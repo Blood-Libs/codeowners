@@ -1,0 +1,282 @@
+/// Pattern classification, matching, anchoring, character class, escape, and anti-ReDoS tests.
+namespace codeowners
+
+test "pattern_catch_all_variants" {
+    assert pattern_matches("*", "a.txt")
+    assert pattern_matches("*", "a/b/c/d.rs")
+    assert pattern_matches("**", "a.txt")
+    assert pattern_matches("**", "a/b/c.rs")
+    assert pattern_matches("/**", "a/b/c.rs")
+    assert !pattern_matches("*", "")
+    assert !pattern_matches("**", "")
+}
+
+test "pattern_extension_matching_and_dir_dot" {
+    assert pattern_matches("*.rs", "lib.rs")
+    assert pattern_matches("*.rs", "crates/core/src/lib.rs")
+    assert !pattern_matches("*.rs", "crates/core/src/lib.rs.bak")
+    assert !pattern_matches("*.rs", "crates/core/src/lib.ts")
+    assert pattern_matches("*.spec.ts", "packages/web/app.spec.ts")
+    assert !pattern_matches("*.spec.ts", "packages/web/app.ts")
+    // Implied owned children when a directory itself ends with `.rs`.
+    assert pattern_matches("*.rs", "weird.rs/child.txt")
+    assert !pattern_matches("*.rs", "weird.ts/child.txt")
+}
+
+test "pattern_github_vs_softprops_anchoring" {
+    let gh: ParseOptions = ParseOptions.github()
+    let sp: ParseOptions = ParseOptions.softprops()
+
+    // In GitHub spec, `docs/*` has a middle `/` so it anchors at root.
+    assert pattern_matches_with("docs/*", "docs/guide.md", gh)
+    assert !pattern_matches_with("docs/*", "docs/sub/guide.md", gh)
+    assert !pattern_matches_with("docs/*", "foo/docs/guide.md", gh)
+
+    // In Softprops 0.1.3 compatibility mode, `docs/*` floats as `**/docs/*`.
+    assert pattern_matches_with("docs/*", "docs/guide.md", sp)
+    assert pattern_matches_with("docs/*", "foo/docs/guide.md", sp)
+    assert pattern_matches_with("docs/*", "foo/bar/docs/guide.md", sp)
+    assert !pattern_matches_with("docs/*", "foo/bar/docs/sub/guide.md", sp)
+
+    // Leading `/` anchors in BOTH dialects.
+    assert pattern_matches_with("/docs/*", "docs/guide.md", gh)
+    assert pattern_matches_with("/docs/*", "docs/guide.md", sp)
+    assert !pattern_matches_with("/docs/*", "foo/docs/guide.md", gh)
+    assert !pattern_matches_with("/docs/*", "foo/docs/guide.md", sp)
+    assert !pattern_matches_with("/docs/*", "docs/sub/guide.md", gh)
+    assert !pattern_matches_with("/docs/*", "docs/sub/guide.md", sp)
+
+    // `/*.md` in GitHub matches ONLY root `.md` files; in Softprops it normalizes to `*.md`.
+    assert pattern_matches_with("/*.md", "README.md", gh)
+    assert !pattern_matches_with("/*.md", "docs/README.md", gh)
+    assert pattern_matches_with("/*.md", "README.md", sp)
+    assert pattern_matches_with("/*.md", "docs/README.md", sp)
+}
+
+test "pattern_directories_trailing_slash_and_globstar" {
+    // Anchored directory `/build/logs/`
+    assert pattern_matches("/build/logs/", "build/logs/a.log")
+    assert pattern_matches("/build/logs/", "build/logs/nested/a.log")
+    assert !pattern_matches("/build/logs/", "build/logs")
+    assert !pattern_matches("/build/logs/", "foo/build/logs/a.log")
+    assert !pattern_matches("/build/logs/", "build/logs2/a.log")
+
+    // Unanchored directory `apps/`
+    assert pattern_matches("apps/", "apps/web/index.ts")
+    assert pattern_matches("apps/", "packages/apps/web/index.ts")
+    assert pattern_matches("apps/", "a/b/apps/x.rs")
+    assert !pattern_matches("apps/", "apps")
+    assert !pattern_matches("apps/", "myapps/x.rs")
+
+    // Trailing `/**`
+    assert pattern_matches("/services/**", "services/api/main.rs")
+    assert pattern_matches("/services/**", "services/README.md")
+    assert !pattern_matches("/services/**", "services")
+    assert !pattern_matches("/services/**", "x/services/api/main.rs")
+}
+
+test "pattern_double_star_leading_middle_trailing" {
+    // Leading `**/logs`
+    assert pattern_matches("**/logs", "logs")
+    assert pattern_matches("**/logs", "a/b/logs")
+    assert pattern_matches("**/logs", "logs/err.txt")
+    assert pattern_matches("**/logs", "a/b/logs/err.txt")
+    assert !pattern_matches("**/logs", "a/b/mylogs/err.txt")
+
+    // Middle `a/**/b` (0, 1, or many intermediate segments)
+    assert pattern_matches("/a/**/b", "a/b")
+    assert pattern_matches("/a/**/b", "a/x/b")
+    assert pattern_matches("/a/**/b", "a/x/y/z/b")
+    assert pattern_matches("/a/**/b", "a/x/b/child.rs")
+    assert !pattern_matches("/a/**/b", "z/a/b")
+    assert !pattern_matches("/a/**/b", "a/x/c")
+
+    // Combined `/services/**/migrations/**`
+    assert pattern_matches("/services/**/migrations/**", "services/migrations/001.sql")
+    assert pattern_matches("/services/**/migrations/**", "services/billing/migrations/001.sql")
+    assert pattern_matches("/services/**/migrations/**", "services/billing/db/migrations/v2/001.sql")
+    assert !pattern_matches("/services/**/migrations/**", "services/billing/migrations")
+    assert !pattern_matches("/services/**/migrations/**", "packages/billing/migrations/001.sql")
+
+    // Unanchored `**/proto/*.proto`
+    assert pattern_matches("**/proto/*.proto", "proto/user.proto")
+    assert pattern_matches("**/proto/*.proto", "services/auth/proto/user.proto")
+    assert !pattern_matches("**/proto/*.proto", "services/auth/proto/v1/user.proto")
+    assert !pattern_matches("**/proto/*.proto", "services/auth/proto/user.rs")
+}
+
+test "pattern_question_mark_and_utf8" {
+    assert pattern_matches("/config/env-?.yaml", "config/env-a.yaml")
+    assert pattern_matches("/config/env-?.yaml", "config/env-9.yaml")
+    assert !pattern_matches("/config/env-?.yaml", "config/env-10.yaml")
+    assert !pattern_matches("/config/env-?.yaml", "config/env-.yaml")
+    assert !pattern_matches("/config/env-?.yaml", "config/env-/.yaml")
+
+    // `?` matches a single multi-byte UTF-8 scalar value.
+    assert pattern_matches("/i18n/?.txt", "i18n/é.txt")
+    assert !pattern_matches("/i18n/?.txt", "i18n/éa.txt")
+}
+
+test "pattern_character_classes_and_negation" {
+    assert pattern_matches("/db/migrations/[0-9][0-9]_*.sql", "db/migrations/01_init.sql")
+    assert pattern_matches("/db/migrations/[0-9][0-9]_*.sql", "db/migrations/42_users.sql")
+    assert !pattern_matches("/db/migrations/[0-9][0-9]_*.sql", "db/migrations/a1_init.sql")
+
+    assert pattern_matches("/services/[!0-9]*/src/*.rs", "services/auth/src/lib.rs")
+    assert !pattern_matches("/services/[!0-9]*/src/*.rs", "services/9lives/src/lib.rs")
+
+    assert pattern_matches("/pkg/[abc].txt", "pkg/b.txt")
+    assert !pattern_matches("/pkg/[abc].txt", "pkg/d.txt")
+
+    // Caret negation `[^a-z]`
+    assert pattern_matches("/pkg/[^a-z].txt", "pkg/5.txt")
+    assert !pattern_matches("/pkg/[^a-z].txt", "pkg/m.txt")
+
+    // Leading `]` inside class `[]a]` matches literal `]` or `a`.
+    assert pattern_matches("/pkg/[]a].txt", "pkg/].txt")
+    assert pattern_matches("/pkg/[]a].txt", "pkg/a.txt")
+    assert !pattern_matches("/pkg/[]a].txt", "pkg/b.txt")
+
+    // Unclosed `[` falls back to literal `[` without trapping.
+    assert pattern_matches("/pkg/[abc.txt", "pkg/[abc.txt")
+    assert !pattern_matches("/pkg/[abc.txt", "pkg/a.txt")
+}
+
+test "pattern_backslash_escapes" {
+    assert pattern_matches("docs/my\\ file.md", "docs/my file.md")
+    assert !pattern_matches("docs/my\\ file.md", "docs/my_file.md")
+    assert pattern_matches("\\#README.md", "#README.md")
+    assert pattern_matches("\\#README.md", "sub/#README.md")
+    assert pattern_matches("/literal/\\*.txt", "literal/*.txt")
+    assert !pattern_matches("/literal/\\*.txt", "literal/foo.txt")
+    assert pattern_matches("/literal/\\?.txt", "literal/?.txt")
+    assert !pattern_matches("/literal/\\?.txt", "literal/a.txt")
+}
+
+test "pattern_implied_children_and_exact_paths" {
+    assert pattern_matches("/services/billing/src/ledger.rs", "services/billing/src/ledger.rs")
+    assert !pattern_matches("/services/billing/src/ledger.rs", "x/services/billing/src/ledger.rs")
+    assert pattern_matches("/services/billing", "services/billing")
+    assert pattern_matches("/services/billing", "services/billing/src/ledger.rs")
+    assert !pattern_matches("/services/billing", "services/billing2/src/ledger.rs")
+
+    // Unanchored literal basename `Makefile`
+    assert pattern_matches("Makefile", "Makefile")
+    assert pattern_matches("Makefile", "crates/core/Makefile")
+    assert pattern_matches("Makefile", "Makefile/sub.mk")
+    assert !pattern_matches("Makefile", "crates/core/Makefile.in")
+}
+
+test "pattern_case_sensitivity_modes" {
+    let cs: ParseOptions = ParseOptions.github()
+    let ci: ParseOptions = ParseOptions.softprops()
+
+    assert pattern_matches_with("*.RS", "src/LIB.RS", cs)
+    assert !pattern_matches_with("*.RS", "src/lib.rs", cs)
+    assert pattern_matches_with("*.RS", "src/lib.rs", ci)
+    assert pattern_matches_with("/Docs/", "docs/guide.md", ci)
+    assert !pattern_matches_with("/Docs/", "docs/guide.md", cs)
+    assert pattern_matches_with("/pkg/[A-F]*.txt", "pkg/beta.txt", ci)
+    assert !pattern_matches_with("/pkg/[A-F]*.txt", "pkg/beta.txt", cs)
+}
+
+test "pattern_anti_redos_adversarial_linear" {
+    // Pathological backtracking inputs that blow up naive recursive glob matchers.
+    assert !pattern_matches(
+        "*a*a*a*a*a*a*a*a*a*a*a*a*b",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac",
+    )
+    assert !pattern_matches(
+        "**/a/**/a/**/a/**/a/**/a/**/b",
+        "a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/c",
+    )
+    assert pattern_matches(
+        "**/a/**/a/**/a/**/a/**/b",
+        "x/a/y/a/z/a/w/a/u/b",
+    )
+}
+
+test "pattern_syntax_validation" {
+    validate_pattern_syntax("/services/**/*.rs", true, 1u64, 0u64)?
+
+    let neg_err: bool = try {
+        validate_pattern_syntax("!*.rs", true, 2u64, 0u64)?
+        false
+    } catch {
+        CodeownersError.UnsupportedNegation { line, .. } => line == 2u64,
+        CodeownersError.InvalidPattern { .. }
+        | CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidOwner { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert neg_err
+
+    let triple_star: bool = try {
+        validate_pattern_syntax("a/***/b", true, 3u64, 0u64)?
+        false
+    } catch {
+        CodeownersError.InvalidPattern { line, .. } => line == 3u64,
+        CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidOwner { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert triple_star
+
+    let unclosed: bool = try {
+        validate_pattern_syntax("/src/[a-z.rs", true, 4u64, 0u64)?
+        false
+    } catch {
+        CodeownersError.InvalidPattern { line, .. } => line == 4u64,
+        CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidOwner { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert unclosed
+
+    let dangling_esc: bool = try {
+        validate_pattern_syntax("/src/foo\\", true, 5u64, 0u64)?
+        false
+    } catch {
+        CodeownersError.InvalidPattern { line, .. } => line == 5u64,
+        CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidOwner { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert dangling_esc
+}
+
+test "pattern_fast_path_classification_coverage" {
+    let gh: Dialect = .GitHub
+    assert analyze_pattern("*", Range.new(0u64, 1u64), gh, true).kind == .CatchAll
+    assert analyze_pattern("**", Range.new(0u64, 2u64), gh, true).kind == .CatchAll
+    assert analyze_pattern("*.rs", Range.new(0u64, 4u64), gh, true).kind == .ExtAny
+    assert analyze_pattern("Makefile", Range.new(0u64, 8u64), gh, true).kind == .LiteralBasename
+    assert analyze_pattern("/src/main.rs", Range.new(0u64, 12u64), gh, true).kind == .AnchoredExact
+    assert analyze_pattern("/services/", Range.new(0u64, 10u64), gh, true).kind == .AnchoredDirPrefix
+    assert analyze_pattern("/services/**", Range.new(0u64, 12u64), gh, true).kind == .AnchoredDirPrefix
+    assert analyze_pattern("/docs/*", Range.new(0u64, 7u64), gh, true).kind == .AnchoredDirDirect
+    assert analyze_pattern("/services/api/*.rs", Range.new(0u64, 18u64), gh, true).kind == .AnchoredDirExt
+    assert analyze_pattern("apps/", Range.new(0u64, 5u64), gh, true).kind == .AnyDirPrefix
+    assert analyze_pattern("**/migrations/**", Range.new(0u64, 16u64), gh, true).kind == .AnyDirPrefix
+    assert analyze_pattern("**/docs/*", Range.new(0u64, 9u64), gh, true).kind == .AnyDirDirect
+    assert analyze_pattern("**/proto/*.proto", Range.new(0u64, 16u64), gh, true).kind == .AnyDirExt
+    assert analyze_pattern("/services/**/migrations/**", Range.new(0u64, 25u64), gh, true).kind == .General
+}
+
+test "pattern_leading_slash_normalization_on_query_path" {
+    assert pattern_matches("/docs/", "/docs/intro.md")
+    assert pattern_matches("/docs/", "///docs/intro.md")
+    assert pattern_matches("*.ts", "/packages/web/index.ts")
+    assert !pattern_matches("*.ts", "///")
+}

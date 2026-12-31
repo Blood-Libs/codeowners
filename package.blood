@@ -1,0 +1,10 @@
+/// Pure Blood zero-allocation GitHub & GitLab CODEOWNERS parser, anti-ReDoS pattern engine,
+/// indexed and streaming last-match-wins resolver, rule linter, and canonical writer over `[u8]` / `view str`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "codeowners"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

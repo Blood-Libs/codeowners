@@ -1,0 +1,565 @@
+/// Zero-allocation streaming CODEOWNERS line parser (`CodeownersLineIter`), owner tokenizer
+/// (`OwnerTokenIter`), single-pass streaming resolver (`owners_of_streaming`), and stack/slice
+/// indexer (`index_codeowners_into`, `resolve_indexed`).
+///
+/// Every cursor and function in this module executes with **0 heap allocations**
+/// (`@budget(max_heap_allocs: 0)` proven in the Blood BIR VM).
+namespace codeowners
+
+// ---------------------------------------------------------------------------
+// Streaming Line Events & `CodeownersLineIter` (`@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Event yielded by [[CodeownersLineIter]] for each physical line of a CODEOWNERS file.
+@derive(Copy, Eq, Show)
+pub enum LineEvent {
+    /// Blank or whitespace-only line.
+    Blank { pub line: u64 }
+    /// Full-line `# ...` comment (`text` points to bytes after `#`).
+    Comment { pub line: u64, pub text: Range }
+    /// GitLab section header (`[SectionName]`, `[SectionName][N]`, `^[Optional]`, plus optional
+    /// trailing default owners `[defaults_start..defaults_end]`).
+    SectionHeader {
+        pub line: u64
+        pub name: Range
+        pub optional: bool
+        pub min_approvals: u32
+        pub defaults_start: u64
+        pub defaults_end: u64
+    }
+    /// Malformed GitLab section header (only yielded when `allow_gitlab_sections` is enabled).
+    InvalidSection { pub line: u64, pub raw: Range }
+    /// Pattern rule line: `pattern` range + slice `[owners_start..owners_end]` of owner tokens.
+    RuleLine {
+        pub line: u64
+        pub pattern: Range
+        pub owners_start: u64
+        pub owners_end: u64
+    }
+}
+
+/// Zero-allocation streaming iterator over lines of a CODEOWNERS byte buffer (`@derive(Copy)`).
+///
+/// Strips an optional UTF-8 BOM (`0xEF 0xBB 0xBF`) on line 1, supports LF and CRLF, handles
+/// escaped whitespace (`\ `) and escaped `#` (`\#`) inside patterns, strips inline `#` comments,
+/// and recognizes GitLab `[SectionName][N]` / `^[OptionalSection]` headers when enabled.
+@derive(Copy, Eq, Show)
+pub struct CodeownersLineIter {
+    pub pos: u64
+    pub line: u64
+    pub opts: ParseOptions
+    pub started: bool
+}
+
+/// Construct a new [[CodeownersLineIter]] with official GitHub defaults.
+pub fn CodeownersLineIter.new() -> CodeownersLineIter {
+    CodeownersLineIter.with_options(ParseOptions.github())
+}
+
+/// Construct a new [[CodeownersLineIter]] with custom [[ParseOptions]].
+pub fn CodeownersLineIter.with_options(opts: ParseOptions) -> CodeownersLineIter {
+    CodeownersLineIter {
+        pos: 0u64,
+        line: 0u64,
+        opts: opts,
+        started: false,
+    }
+}
+
+/// Parse a GitLab section header line `buf[start..end]` where `buf[start]` is `[` or `^[`.
+priv fn parse_gitlab_section_header(
+    buf: [u8],
+    start: u64,
+    end: u64,
+    line: u64,
+    allow_inline_comments: bool,
+) -> LineEvent {
+    let i: u64 = start
+    let optional: bool = false
+    if i < end && buf[i] == 0x5Eu8 {
+        optional = true
+        i += 1u64
+    }
+    if i >= end || buf[i] != 0x5Bu8 {
+        return .InvalidSection { line: line, raw: Range.new(start, end) }
+    }
+    i += 1u64
+    let name_start: u64 = i
+    let name_end: u64 = NO_INDEX
+    while i < end {
+        if buf[i] == 0x5Du8 {
+            name_end = i
+            i += 1u64
+            break
+        }
+        i += 1u64
+    }
+    if name_end == NO_INDEX {
+        return .InvalidSection { line: line, raw: Range.new(start, end) }
+    }
+    // Trim surrounding horizontal whitespace inside `[ Section Name ]`.
+    let ns: u64 = name_start
+    let ne: u64 = name_end
+    while ns < ne && is_hws(buf[ns]) {
+        ns += 1u64
+    }
+    while ne > ns && is_hws(buf[ne - 1u64]) {
+        ne -= 1u64
+    }
+    if ns >= ne {
+        return .InvalidSection { line: line, raw: Range.new(start, end) }
+    }
+
+    // Optional `[N]` minimum approval count immediately following `]`.
+    let min_approvals: u32 = 0u32
+    if i < end && buf[i] == 0x5Bu8 {
+        i += 1u64
+        let num_start: u64 = i
+        let num_end: u64 = NO_INDEX
+        while i < end {
+            if buf[i] == 0x5Du8 {
+                num_end = i
+                i += 1u64
+                break
+            }
+            i += 1u64
+        }
+        if num_end == NO_INDEX {
+            return .InvalidSection { line: line, raw: Range.new(start, end) }
+        }
+        let .Some(parsed_n) = parse_ascii_u32(buf[num_start..num_end]) else {
+            return .InvalidSection { line: line, raw: Range.new(start, end) }
+        }
+        min_approvals = parsed_n
+    }
+
+    // Must be followed by end-of-line, whitespace, or inline `#`.
+    if i < end && !is_hws(buf[i]) && !(allow_inline_comments && buf[i] == 0x23u8) {
+        return .InvalidSection { line: line, raw: Range.new(start, end) }
+    }
+
+    let def_start: u64 = i
+    let def_end: u64 = end
+    if allow_inline_comments {
+        let j: u64 = def_start
+        while j < def_end {
+            if buf[j] == 0x23u8 {
+                def_end = j
+                break
+            }
+            j += 1u64
+        }
+    }
+    while def_start < def_end && is_hws(buf[def_start]) {
+        def_start += 1u64
+    }
+    while def_end > def_start && is_hws(buf[def_end - 1u64]) {
+        def_end -= 1u64
+    }
+
+    .SectionHeader {
+        line: line,
+        name: Range.new(ns, ne),
+        optional: optional,
+        min_approvals: min_approvals,
+        defaults_start: def_start,
+        defaults_end: def_end,
+    }
+}
+
+/// Advance the iterator by one physical line in `buf` with **0 heap allocations**.
+pub fn CodeownersLineIter.next(mut it: CodeownersLineIter, buf: [u8]) -> Option<LineEvent> {
+    let n: u64 = buf.len()
+    if !it.started {
+        it.started = true
+        if n >= 3u64 && buf[0u64] == 0xEFu8 && buf[1u64] == 0xBBu8 && buf[2u64] == 0xBFu8 {
+            it.pos = 3u64
+        }
+    }
+    if it.pos >= n {
+        return .None
+    }
+
+    let line_start: u64 = it.pos
+    let i: u64 = line_start
+    while i < n && buf[i] != 0x0Au8 {
+        i += 1u64
+    }
+    let line_end: u64 = i
+    if i < n && buf[i] == 0x0Au8 {
+        it.pos = i + 1u64
+    } else {
+        it.pos = n
+    }
+    // Strip trailing CR in CRLF.
+    if line_end > line_start && buf[line_end - 1u64] == 0x0Du8 {
+        line_end -= 1u64
+    }
+    it.line += 1u64
+    let cur_line: u64 = it.line
+
+    // Skip leading horizontal whitespace.
+    let s: u64 = line_start
+    while s < line_end && is_hws(buf[s]) {
+        s += 1u64
+    }
+    if s >= line_end {
+        return .Some(.Blank { line: cur_line })
+    }
+
+    // Full-line `#` comment.
+    if buf[s] == 0x23u8 {
+        return .Some(.Comment { line: cur_line, text: Range.new(s + 1u64, line_end) })
+    }
+
+    // GitLab section header (`[Section]` or `^[Section]`) when enabled.
+    if it.opts.allow_gitlab_sections {
+        let is_sec: bool = buf[s] == 0x5Bu8
+            || (buf[s] == 0x5Eu8 && s + 1u64 < line_end && buf[s + 1u64] == 0x5Bu8)
+        if is_sec {
+            return .Some(parse_gitlab_section_header(buf, s, line_end, cur_line, it.opts.allow_inline_comments))
+        }
+    }
+
+    // Parse pattern token: stops at first unescaped horizontal whitespace (or unescaped `#` if inline comments).
+    let pat_start: u64 = s
+    let p: u64 = s
+    let allow_esc: bool = it.opts.allow_escapes
+    while p < line_end {
+        let b: u8 = buf[p]
+        if allow_esc && b == 0x5Cu8 && p + 1u64 < line_end {
+            p += 2u64
+            continue
+        }
+        if is_hws(b) {
+            break
+        }
+        p += 1u64
+    }
+    let pat_end: u64 = p
+
+    // Remainder of line holds owners (up to optional inline `#` comment).
+    let own_start: u64 = pat_end
+    let own_end: u64 = line_end
+    if it.opts.allow_inline_comments {
+        let j: u64 = own_start
+        while j < own_end {
+            if buf[j] == 0x23u8 {
+                own_end = j
+                break
+            }
+            j += 1u64
+        }
+    }
+    while own_start < own_end && is_hws(buf[own_start]) {
+        own_start += 1u64
+    }
+    while own_end > own_start && is_hws(buf[own_end - 1u64]) {
+        own_end -= 1u64
+    }
+
+    .Some(.RuleLine {
+        line: cur_line,
+        pattern: Range.new(pat_start, pat_end),
+        owners_start: own_start,
+        owners_end: own_end,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Owner Token Iterator (`OwnerTokenIter`, `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Token yielded by [[OwnerTokenIter]].
+@derive(Copy, Eq, Show)
+pub enum OwnerToken {
+    Valid { pub owner: OwnerView }
+    Invalid { pub range: Range }
+}
+
+/// Zero-allocation iterator over whitespace-separated owner tokens in `buf[pos..end]`.
+@derive(Copy, Eq, Show)
+pub struct OwnerTokenIter {
+    pub pos: u64
+    pub end: u64
+}
+
+/// Construct a new [[OwnerTokenIter]] over `buf[start..end]`.
+@inline(always)
+pub fn OwnerTokenIter.new(start: u64, end: u64) -> OwnerTokenIter {
+    OwnerTokenIter { pos: start, end: end }
+}
+
+/// Yield the next owner token in `buf`, classifying it without allocating.
+@inline
+pub fn OwnerTokenIter.next(mut it: OwnerTokenIter, buf: [u8]) -> Option<OwnerToken> {
+    let lim: u64 = if it.end <= buf.len() { it.end } else { buf.len() }
+    let i: u64 = it.pos
+    while i < lim && is_ascii_ws(buf[i]) {
+        i += 1u64
+    }
+    if i >= lim {
+        it.pos = lim
+        return .None
+    }
+    let tok_start: u64 = i
+    while i < lim && !is_ascii_ws(buf[i]) {
+        i += 1u64
+    }
+    it.pos = i
+    let r: Range = Range.new(tok_start, i)
+    if parse_owner_view(buf, r) is .Some(ov) {
+        return .Some(.Valid { owner: ov })
+    }
+    .Some(.Invalid { range: r })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Single-Pass Streaming Resolver (`owners_of_streaming`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation match result returned by `owners_of_streaming` / `owners_of_streaming_with`.
+@derive(Copy, Eq, Show)
+pub struct StreamingMatch {
+    /// 1-based line number of the last matching rule.
+    pub line: u64
+    /// Byte range of the matching pattern inside `codeowners_bytes`.
+    pub pattern: Range
+    /// Byte range `[owners_start..owners_end]` of the effective owners slice (rule owners, or
+    /// GitLab section default owners when `uses_section_defaults == true`).
+    pub owners_start: u64
+    pub owners_end: u64
+    /// GitLab section name range (empty when unsectioned).
+    pub section_name: Range
+    pub section_optional: bool
+    pub section_min_approvals: u32
+    pub uses_section_defaults: bool
+}
+
+/// Iterate the valid [[OwnerView]]s of a [[StreamingMatch]] with 0 heap allocations.
+@inline(always)
+pub fn StreamingMatch.owners_iter(m: StreamingMatch) -> OwnerTokenIter {
+    OwnerTokenIter.new(m.owners_start, m.owners_end)
+}
+
+/// Evaluate CODEOWNERS last-match-wins ownership for `path` in a single streaming pass over
+/// `codeowners_bytes` with **0 heap allocations** (default GitHub semantics).
+pub fn owners_of_streaming(codeowners_bytes: [u8], path: [u8]) -> Option<StreamingMatch> {
+    owners_of_streaming_with(codeowners_bytes, path, ParseOptions.github())
+}
+
+/// Evaluate CODEOWNERS last-match-wins ownership for `path` in a single streaming pass over
+/// `codeowners_bytes` under custom [[ParseOptions]] with **0 heap allocations**.
+pub fn owners_of_streaming_with(
+    codeowners_bytes: [u8],
+    path: [u8],
+    opts: ParseOptions,
+) -> Option<StreamingMatch> {
+    let norm_path: [u8] = strip_leading_slashes(path)
+    if norm_path.len() == 0u64 {
+        return .None
+    }
+    let summary: PathSummary = summarize_path(norm_path)
+    let it: CodeownersLineIter = CodeownersLineIter.with_options(opts)
+    let best: Option<StreamingMatch> = .None
+
+    let cur_sec_name: Range = Range.empty(0u64)
+    let cur_sec_opt: bool = false
+    let cur_sec_min: u32 = 0u32
+    let cur_sec_def_start: u64 = 0u64
+    let cur_sec_def_end: u64 = 0u64
+
+    loop {
+        let .Some(ev) = it.next(codeowners_bytes) else { break }
+        match ev {
+            .Blank { .. } | .Comment { .. } | .InvalidSection { .. } => (),
+            .SectionHeader { name, optional, min_approvals, defaults_start, defaults_end, .. } => {
+                cur_sec_name = name
+                cur_sec_opt = optional
+                cur_sec_min = min_approvals
+                cur_sec_def_start = defaults_start
+                cur_sec_def_end = defaults_end
+            },
+            .RuleLine { line, pattern, owners_start, owners_end } => {
+                let meta: CompiledPatternMeta = analyze_pattern(
+                    codeowners_bytes,
+                    pattern,
+                    opts.dialect,
+                    opts.allow_escapes,
+                )
+                if pattern_matches_compiled(
+                    codeowners_bytes,
+                    meta,
+                    norm_path,
+                    summary,
+                    opts,
+                ) {
+                    let use_defaults: bool = opts.allow_gitlab_sections
+                        && owners_start >= owners_end
+                        && !cur_sec_name.is_empty()
+                        && cur_sec_def_start < cur_sec_def_end
+                    let eff_start: u64 = if use_defaults { cur_sec_def_start } else { owners_start }
+                    let eff_end: u64 = if use_defaults { cur_sec_def_end } else { owners_end }
+                    best = .Some(StreamingMatch {
+                        line: line,
+                        pattern: pattern,
+                        owners_start: eff_start,
+                        owners_end: eff_end,
+                        section_name: cur_sec_name,
+                        section_optional: cur_sec_opt,
+                        section_min_approvals: cur_sec_min,
+                        uses_section_defaults: use_defaults,
+                    })
+                }
+            },
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Pre-Indexed Buffer Compiler & Resolver (`index_codeowners_into`)
+// ---------------------------------------------------------------------------
+
+/// Compile `buf` into caller-provided stack/slice buffers (`rules_out`, `owners_out`) with
+/// **0 heap allocations**, returning `(num_rules, num_owners)`.
+///
+/// Designed for ultra-fast batch resolution (e.g. querying thousands of paths against a single
+/// CODEOWNERS file under `@budget(max_heap_allocs: 0)`).
+pub fn index_codeowners_into(
+    buf: [u8],
+    opts: ParseOptions,
+    mut rules_out: [IndexedRule],
+    mut owners_out: [OwnerView],
+) -> (u64, u64) fails { CodeownersError } {
+    let it: CodeownersLineIter = CodeownersLineIter.with_options(opts)
+    let r_cap: u64 = rules_out.len()
+    let o_cap: u64 = owners_out.len()
+    let r_cnt: u64 = 0u64
+    let o_cnt: u64 = 0u64
+
+    let cur_sec_id: u32 = 0u32
+    let cur_sec_def_start: u32 = 0u32
+    let cur_sec_def_count: u16 = 0u16
+
+    loop {
+        let .Some(ev) = it.next(buf) else { break }
+        match ev {
+            .Blank { .. } | .Comment { .. } => (),
+            .InvalidSection { line, raw } => {
+                if opts.strict_patterns {
+                    fail .InvalidSectionHeader { line: line, offset: raw.start }
+                }
+            },
+            .SectionHeader { line, defaults_start, defaults_end, .. } => {
+                cur_sec_id += 1u32
+                let dstart: u32 = o_cnt.to_u32()
+                let dcnt: u64 = 0u64
+                let oit: OwnerTokenIter = OwnerTokenIter.new(defaults_start, defaults_end)
+                loop {
+                    let .Some(tok) = oit.next(buf) else { break }
+                    match tok {
+                        .Valid { owner } => {
+                            if o_cnt >= o_cap {
+                                fail .BufferTooSmall { needed: o_cnt + 1u64, capacity: o_cap }
+                            }
+                            owners_out[o_cnt] = owner
+                            o_cnt += 1u64
+                            dcnt += 1u64
+                        },
+                        .Invalid { range } => {
+                            if opts.strict_owners {
+                                fail .InvalidOwner { line: line, offset: range.start }
+                            }
+                        },
+                    }
+                }
+                cur_sec_def_start = dstart
+                cur_sec_def_count = dcnt.to_u16()
+            },
+            .RuleLine { line, pattern, owners_start, owners_end } => {
+                if opts.strict_patterns {
+                    validate_pattern_syntax(pattern.slice(buf), opts.allow_escapes, line, pattern.start)?
+                }
+                if r_cnt >= r_cap {
+                    fail .BufferTooSmall { needed: r_cnt + 1u64, capacity: r_cap }
+                }
+
+                let meta: CompiledPatternMeta = analyze_pattern(buf, pattern, opts.dialect, opts.allow_escapes)
+                let r_ostart: u32 = o_cnt.to_u32()
+                let r_ocnt: u64 = 0u64
+                let oit: OwnerTokenIter = OwnerTokenIter.new(owners_start, owners_end)
+                loop {
+                    let .Some(tok) = oit.next(buf) else { break }
+                    match tok {
+                        .Valid { owner } => {
+                            if o_cnt >= o_cap {
+                                fail .BufferTooSmall { needed: o_cnt + 1u64, capacity: o_cap }
+                            }
+                            owners_out[o_cnt] = owner
+                            o_cnt += 1u64
+                            r_ocnt += 1u64
+                        },
+                        .Invalid { range } => {
+                            if opts.strict_owners {
+                                fail .InvalidOwner { line: line, offset: range.start }
+                            }
+                        },
+                    }
+                }
+
+                let inherits: bool = opts.allow_gitlab_sections
+                    && r_ocnt == 0u64
+                    && cur_sec_id > 0u32
+                    && cur_sec_def_count > 0u16
+                let eff_start: u32 = if inherits { cur_sec_def_start } else { r_ostart }
+                let eff_count: u16 = if inherits { cur_sec_def_count } else { r_ocnt.to_u16() }
+
+                rules_out[r_cnt] = IndexedRule {
+                    meta: meta,
+                    owners_start: eff_start,
+                    owners_count: eff_count,
+                    inherits_section_defaults: inherits,
+                    section_index: cur_sec_id,
+                    line: line.to_u32(),
+                }
+                r_cnt += 1u64
+            },
+        }
+    }
+
+    (r_cnt, o_cnt)
+}
+
+/// Resolve last-match-wins ownership for `path` against pre-indexed `rules` with **0 heap allocations**.
+///
+/// Walks `rules` in reverse order (`rules.len() - 1` down to `0`) so the very first match wins
+/// immediately, using a single `PathSummary` for 1-cycle fast rejection across all rule kinds.
+pub fn resolve_indexed(
+    source: [u8],
+    rules: [IndexedRule],
+    path: [u8],
+    opts: ParseOptions,
+) -> Option<MatchView> {
+    let norm_path: [u8] = strip_leading_slashes(path)
+    if norm_path.len() == 0u64 || rules.len() == 0u64 {
+        return .None
+    }
+    let summary: PathSummary = summarize_path(norm_path)
+    let i: u64 = rules.len()
+    while i > 0u64 {
+        i -= 1u64
+        let r: IndexedRule = rules[i]
+        if pattern_matches_compiled(source, r.meta, norm_path, summary, opts) {
+            return .Some(MatchView {
+                rule_index: i,
+                line: r.line.to_u64(),
+                owners_start: r.owners_start,
+                owners_count: r.owners_count,
+                section_index: r.section_index,
+                from_section_defaults: r.inherits_section_defaults,
+            })
+        }
+    }
+    .None
+}

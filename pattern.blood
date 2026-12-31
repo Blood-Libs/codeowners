@@ -1,0 +1,1263 @@
+/// Anti-ReDoS zero-allocation CODEOWNERS pattern classifier and matcher (`pattern.blood`).
+///
+/// Supports the full GitHub & GitLab CODEOWNERS (gitignore-style) pattern grammar plus
+/// `softprops/codeowners` compatibility mode:
+/// - `*` (within segment, or across `/` in unanchored single-segment `Softprops` mode)
+/// - `**` (zero or more directory segments: `**/logs`, `a/**/b`, `/services/**`)
+/// - `?` (single UTF-8 scalar value excluding `/`)
+/// - `[abc]`, `[a-z]`, `[!0-9]`, `[^0-9]` character classes with ranges and escapes
+/// - Backslash escapes `\ `, `\#`, `\\`, `\*`, `\?`, `\[`
+/// - Trailing `/` (directory descendants only) and trailing `/*` (direct children only)
+/// - Implied owned children (`foo/bar @owner` owns `foo/bar/baz.rs`)
+///
+/// Guarantees:
+/// - Strictly polynomial / linear time via two-pointer segment & intra-segment matching
+///   (immune to exponential backtracking / ReDoS) plus hard `MAX_PATTERN_STEPS` cap.
+/// - **0 heap allocations** across `analyze_pattern`, `summarize_path`, `pattern_matches`,
+///   and `pattern_matches_compiled` (`@budget(max_heap_allocs: 0)` proven!).
+namespace codeowners
+
+// ---------------------------------------------------------------------------
+// Query Path Summary (computed once per path query, 0 heap allocs)
+// ---------------------------------------------------------------------------
+
+/// Precomputed summary of a normalized repo-relative query path (48 bytes, `@derive(Copy)`).
+///
+/// Computed once in O(path_len) at the start of `Owners.resolve` / `resolve_indexed`, enabling
+/// 1-cycle O(1) fast rejection for extension, basename, anchored-prefix, and directory rules
+/// with mathematically 0 false negatives.
+@derive(Copy, Eq, Show)
+pub struct PathSummary {
+    pub len: u64
+    pub first_slash: u64
+    pub last_slash: u64
+    pub last_dot: u64
+    pub first_seg_hash: u32
+    pub basename_hash: u32
+    pub ext_hash: u32
+    pub dir_bloom: u64
+    pub all_bloom: u64
+    pub has_dir_dot: bool
+}
+
+/// Strip leading `/` bytes from a query path so `/src/main.rs` and `src/main.rs` resolve identically.
+@inline(always)
+pub fn strip_leading_slashes(path: [u8]) -> [u8] from { path } {
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i < n && path[i] == 0x2Fu8 {
+        i += 1u64
+    }
+    path[i..n]
+}
+
+/// Compute a [[PathSummary]] for a normalized query path (without leading `/`) in one O(N) pass.
+@overflow(wrap)
+pub fn summarize_path(path: [u8]) -> PathSummary {
+    let n: u64 = path.len()
+    let first_slash: u64 = NO_INDEX
+    let last_slash: u64 = NO_INDEX
+    let last_dot: u64 = NO_INDEX
+    let first_seg_hash: u32 = 0u32
+    let dir_bloom: u64 = 0u64
+    let has_dir_dot: bool = false
+
+    let seg_hash: u32 = 0x811c_9dc5u32
+    let seg_has_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = path[i]
+        if b == 0x2Fu8 {
+            if first_slash == NO_INDEX {
+                first_slash = i
+                first_seg_hash = seg_hash
+            }
+            dir_bloom = dir_bloom | bloom_bits(seg_hash)
+            if seg_has_dot {
+                has_dir_dot = true
+            }
+            last_slash = i
+            last_dot = NO_INDEX
+            seg_hash = 0x811c_9dc5u32
+            seg_has_dot = false
+        } else {
+            if b == 0x2Eu8 {
+                last_dot = i
+                seg_has_dot = true
+            }
+            let lb: u32 = ascii_lower(b).to_u32()
+            seg_hash = (seg_hash ^ lb) * 0x0100_0193u32
+        }
+        i += 1u64
+    }
+
+    let basename_hash: u32 = seg_hash
+    if first_slash == NO_INDEX {
+        first_seg_hash = basename_hash
+    }
+    let all_bloom: u64 = dir_bloom | bloom_bits(basename_hash)
+
+    let ext_hash: u32 = if last_dot != NO_INDEX {
+        hash_ci_u32(path[last_dot..n])
+    } else {
+        0u32
+    }
+
+    PathSummary {
+        len: n,
+        first_slash: first_slash,
+        last_slash: last_slash,
+        last_dot: last_dot,
+        first_seg_hash: first_seg_hash,
+        basename_hash: basename_hash,
+        ext_hash: ext_hash,
+        dir_bloom: dir_bloom,
+        all_bloom: all_bloom,
+        has_dir_dot: has_dir_dot,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pattern Validation & Pre-Classification (`analyze_pattern`)
+// ---------------------------------------------------------------------------
+
+/// Return `true` when `b` is a glob metacharacter (`*`, `?`, `[`).
+@inline(always)
+priv fn is_glob_meta(b: u8) -> bool {
+    b == 0x2Au8 || b == 0x3Fu8 || b == 0x5Bu8
+}
+
+/// Validate pattern syntax for strict parsing and linter diagnostics (0 heap allocs).
+///
+/// Checks:
+/// - Empty pattern
+/// - Leading `!` negation (unsupported by GitHub CODEOWNERS)
+/// - `***` (3+ consecutive `*`)
+/// - Unclosed `[...` character class
+/// - Trailing dangling `\` escape (when `allow_escapes == true`)
+pub fn validate_pattern_syntax(pat: [u8], allow_escapes: bool, line: u64, offset: u64) -> () fails { CodeownersError } {
+    let n: u64 = pat.len()
+    if n == 0u64 {
+        fail .InvalidPattern { line: line, offset: offset }
+    }
+    if pat[0u64] == 0x21u8 {
+        fail .UnsupportedNegation { line: line, offset: offset }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = pat[i]
+        if allow_escapes && b == 0x5Cu8 {
+            if i + 1u64 >= n {
+                fail .InvalidPattern { line: line, offset: offset + i }
+            }
+            i += 2u64
+            continue
+        }
+        if b == 0x2Au8 {
+            let stars: u64 = 0u64
+            let j: u64 = i
+            while j < n && pat[j] == 0x2Au8 {
+                stars += 1u64
+                j += 1u64
+            }
+            if stars > 2u64 {
+                fail .InvalidPattern { line: line, offset: offset + i }
+            }
+            i = j
+            continue
+        }
+        if b == 0x5Bu8 {
+            // Find matching `]` (ignoring leading `!` / `^` and immediate `]`).
+            let j: u64 = i + 1u64
+            if j < n && (pat[j] == 0x21u8 || pat[j] == 0x5Eu8) {
+                j += 1u64
+            }
+            if j < n && pat[j] == 0x5Du8 {
+                j += 1u64
+            }
+            let closed: bool = false
+            while j < n {
+                if allow_escapes && pat[j] == 0x5Cu8 && j + 1u64 < n {
+                    j += 2u64
+                    continue
+                }
+                if pat[j] == 0x5Du8 {
+                    closed = true
+                    j += 1u64
+                    break
+                }
+                j += 1u64
+            }
+            if !closed {
+                fail .InvalidPattern { line: line, offset: offset + i }
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+}
+
+/// Compute the combined Bloom bitmask for all slash-separated literal segments in `slice`.
+priv fn segments_bloom_mask(slice: [u8]) -> u64 {
+    let n: u64 = slice.len()
+    let mask: u64 = 0u64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || slice[i] == 0x2Fu8 {
+            if i > start {
+                mask = mask | bloom_bits(hash_ci_u32(slice[start..i]))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    mask
+}
+
+/// Return `true` if `s` contains no glob metacharacters (`*`, `?`, `[`) and no `\` (when escaped).
+@inline
+priv fn is_pure_literal_bytes(s: [u8], allow_escapes: bool) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        if is_glob_meta(b) || (allow_escapes && b == 0x5Cu8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Pre-analyze a raw CODEOWNERS pattern token in O(P) with 0 heap allocations.
+pub fn analyze_pattern(source: [u8], raw: Range, dialect: Dialect, allow_escapes: bool) -> CompiledPatternMeta {
+    let pat: [u8] = raw.slice(source)
+    let n: u64 = pat.len()
+    if n == 0u64 {
+        return CompiledPatternMeta.empty()
+    }
+
+    let base_off: u64 = raw.start
+    let lead_slashes: u64 = 0u64
+    while lead_slashes < n && pat[lead_slashes] == 0x2Fu8 {
+        lead_slashes += 1u64
+    }
+
+    let has_escapes: bool = false
+    let has_meta: bool = false
+    let has_double_star: bool = false
+    let has_non_trailing_slash: bool = false
+    let has_any_slash_after_lead: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = pat[i]
+        if allow_escapes && b == 0x5Cu8 {
+            has_escapes = true
+            i += 2u64
+            continue
+        }
+        if b == 0x2Fu8 {
+            if i + 1u64 < n {
+                has_non_trailing_slash = true
+            }
+            if i >= lead_slashes {
+                has_any_slash_after_lead = true
+            }
+        } else if b == 0x2Au8 {
+            has_meta = true
+            if i + 1u64 < n && pat[i + 1u64] == 0x2Au8 {
+                has_double_star = true
+            }
+        } else if b == 0x3Fu8 || b == 0x5Bu8 {
+            has_meta = true
+        }
+        i += 1u64
+    }
+
+    // Check trailing `/` (not preceded by odd number of backslashes when escapes enabled).
+    let trailing_slash: bool = false
+    if n > lead_slashes && pat[n - 1u64] == 0x2Fu8 {
+        if allow_escapes {
+            let bs: u64 = 0u64
+            let k: u64 = n - 1u64
+            while k > 0u64 && pat[k - 1u64] == 0x5Cu8 {
+                bs += 1u64
+                k -= 1u64
+            }
+            trailing_slash = (bs & 1u64) == 0u64
+        } else {
+            trailing_slash = true
+        }
+    }
+
+    // Check trailing `/**` (after a `/`).
+    let trailing_slash_globstar: bool = false
+    if n >= lead_slashes + 3u64
+        && pat[n - 3u64] == 0x2Fu8
+        && pat[n - 2u64] == 0x2Au8
+        && pat[n - 1u64] == 0x2Au8
+    {
+        trailing_slash_globstar = true
+    }
+
+    let dir_only: bool = trailing_slash || trailing_slash_globstar
+
+    // Check trailing `/*` (direct children only; NOT `/**`).
+    let direct_children_only: bool = false
+    if n >= lead_slashes + 2u64
+        && pat[n - 2u64] == 0x2Fu8
+        && pat[n - 1u64] == 0x2Au8
+    {
+        direct_children_only = true
+    }
+
+    // Determine anchoring by dialect.
+    let starts_with_globstar_slash: bool =
+        n >= 3u64 && pat[0u64] == 0x2Au8 && pat[1u64] == 0x2Au8 && pat[2u64] == 0x2Fu8
+
+    let anchored: bool = match dialect {
+        .Softprops => lead_slashes > 0u64,
+        .GitHub | .GitLab => {
+            if lead_slashes > 0u64 {
+                true
+            } else if starts_with_globstar_slash {
+                false
+            } else {
+                has_non_trailing_slash
+            }
+        },
+    }
+
+    // `has_slash` controls whether `*` stops at `/`.
+    // In GitHub/GitLab, `*` NEVER crosses `/` (even for `/*.md`, `*.rs` matches via basename/unanchored).
+    // In Softprops, `has_slash` matches `normalized.contains('/')` from `codeowners 0.1.3`.
+    let has_slash: bool = match dialect {
+        .Softprops => {
+            if pat[0u64] == 0x2Au8 {
+                has_any_slash_after_lead || trailing_slash
+            } else if lead_slashes > 0u64 {
+                has_any_slash_after_lead || trailing_slash
+            } else {
+                // Softprops prepends `**/`, which always introduces `/`.
+                true
+            }
+        },
+        .GitHub | .GitLab => true,
+    }
+
+    let flags: u8 = 0u8
+    if anchored { flags = flags | PAT_FLAG_ANCHORED }
+    if dir_only { flags = flags | PAT_FLAG_DIR_ONLY }
+    if direct_children_only { flags = flags | PAT_FLAG_DIRECT_CHILDREN }
+    if has_slash { flags = flags | PAT_FLAG_HAS_SLASH }
+    if has_escapes { flags = flags | PAT_FLAG_HAS_ESCAPES }
+    if has_double_star { flags = flags | PAT_FLAG_HAS_DOUBLE_STAR }
+
+    let meta: CompiledPatternMeta = CompiledPatternMeta {
+        bloom_mask: 0u64,
+        raw_start: raw.start.to_u32(),
+        raw_len: raw.len().to_u32(),
+        lit_start: 0u32,
+        ext_start: 0u32,
+        seg_hash: 0u32,
+        ext_hash: 0u32,
+        lit_len: 0u16,
+        ext_len: 0u16,
+        kind: .General,
+        flags: flags,
+    }
+
+    // Fast-path classifications only when there are no escapes and pattern fits u16 literal lengths.
+    if has_escapes || n > 65535u64 {
+        return meta
+    }
+
+    // 1. CatchAll: `*`, `**`, `/**`, `/*`? (Careful: `/*` in GitHub only matches root files!)
+    if (n == 1u64 && pat[0u64] == 0x2Au8)
+        || (n == 2u64 && pat[0u64] == 0x2Au8 && pat[1u64] == 0x2Au8)
+        || (n == 3u64 && pat[0u64] == 0x2Fu8 && pat[1u64] == 0x2Au8 && pat[2u64] == 0x2Au8)
+    {
+        meta.kind = .CatchAll
+        meta.flags = meta.flags & (0xFFu8 ^ PAT_FLAG_DIR_ONLY)
+        return meta
+    }
+
+    // In Softprops mode, `/*` normalizes to `*` (CatchAll).
+    if dialect == .Softprops && n == 2u64 && pat[0u64] == 0x2Fu8 && pat[1u64] == 0x2Au8 {
+        meta.kind = .CatchAll
+        meta.flags = meta.flags & (0xFFu8 ^ PAT_FLAG_DIRECT_CHILDREN)
+        return meta
+    }
+
+    // 2. ExtAny: `*.ext` (unanchored, starts with `*.`, no slash, pure literal after `*.`)
+    // Also `/*.ext` in Softprops mode where it normalizes to `*.ext` with `has_slash = false`.
+    let core: [u8] = pat[lead_slashes..n]
+    let core_off: u64 = base_off + lead_slashes
+    let cn: u64 = core.len()
+    if cn == 0u64 {
+        return meta
+    }
+
+    if (!anchored || (dialect == .Softprops && !has_slash))
+        && !has_any_slash_after_lead
+        && cn >= 3u64
+        && core[0u64] == 0x2Au8
+        && core[1u64] == 0x2Eu8
+        && is_pure_literal_bytes(core[2u64..cn], false)
+    {
+        let ext_slice: [u8] = core[1u64..cn]
+        let last_dot_in_ext: u64 = rfind_byte(ext_slice, 0x2Eu8)
+        meta.kind = .ExtAny
+        meta.lit_start = (core_off + 1u64).to_u32()
+        meta.lit_len = (cn - 1u64).to_u16()
+        meta.ext_hash = hash_ci_u32(ext_slice[last_dot_in_ext..ext_slice.len()])
+        return meta
+    }
+
+    // 3. No metacharacters at all!
+    if !has_meta {
+        if trailing_slash {
+            let dir_len: u64 = cn - 1u64
+            if dir_len == 0u64 {
+                return meta
+            }
+            let dir_slice: [u8] = core[0u64..dir_len]
+            if anchored {
+                meta.kind = .AnchoredDirPrefix
+                meta.lit_start = core_off.to_u32()
+                meta.lit_len = dir_len.to_u16()
+                let fs: u64 = find_byte(dir_slice, 0x2Fu8)
+                let first_seg: [u8] = if fs != NO_INDEX { dir_slice[0u64..fs] } else { dir_slice }
+                meta.seg_hash = hash_ci_u32(first_seg)
+                return meta
+            } else {
+                meta.kind = .AnyDirPrefix
+                meta.lit_start = core_off.to_u32()
+                meta.lit_len = dir_len.to_u16()
+                meta.bloom_mask = segments_bloom_mask(dir_slice)
+                return meta
+            }
+        } else {
+            if anchored {
+                meta.kind = .AnchoredExact
+                meta.lit_start = core_off.to_u32()
+                meta.lit_len = cn.to_u16()
+                let fs: u64 = find_byte(core, 0x2Fu8)
+                let first_seg: [u8] = if fs != NO_INDEX { core[0u64..fs] } else { core }
+                meta.seg_hash = hash_ci_u32(first_seg)
+                return meta
+            } else if !has_any_slash_after_lead {
+                meta.kind = .LiteralBasename
+                meta.lit_start = core_off.to_u32()
+                meta.lit_len = cn.to_u16()
+                let h: u32 = hash_ci_u32(core)
+                meta.seg_hash = h
+                meta.bloom_mask = bloom_bits(h)
+                return meta
+            } else {
+                // Softprops unanchored multi-segment literal `foo/bar` -> bloom filter + General.
+                meta.bloom_mask = segments_bloom_mask(core)
+                return meta
+            }
+        }
+    }
+
+    // 4. Anchored literal directory prefix with `/**`: `/services/**` or `services/**` (GitHub)
+    if anchored && trailing_slash_globstar && cn > 3u64 {
+        let dir_len: u64 = cn - 3u64
+        let dir_slice: [u8] = core[0u64..dir_len]
+        if is_pure_literal_bytes(dir_slice, false) {
+            meta.kind = .AnchoredDirPrefix
+            meta.lit_start = core_off.to_u32()
+            meta.lit_len = dir_len.to_u16()
+            let fs: u64 = find_byte(dir_slice, 0x2Fu8)
+            let first_seg: [u8] = if fs != NO_INDEX { dir_slice[0u64..fs] } else { dir_slice }
+            meta.seg_hash = hash_ci_u32(first_seg)
+            return meta
+        }
+    }
+
+    // 5. Anchored literal directory direct children `/docs/*`
+    if anchored && direct_children_only && cn > 2u64 {
+        let dir_len: u64 = cn - 2u64
+        let dir_slice: [u8] = core[0u64..dir_len]
+        if is_pure_literal_bytes(dir_slice, false) {
+            meta.kind = .AnchoredDirDirect
+            meta.lit_start = core_off.to_u32()
+            meta.lit_len = dir_len.to_u16()
+            let fs: u64 = find_byte(dir_slice, 0x2Fu8)
+            let first_seg: [u8] = if fs != NO_INDEX { dir_slice[0u64..fs] } else { dir_slice }
+            meta.seg_hash = hash_ci_u32(first_seg)
+            return meta
+        }
+    }
+
+    // 6. Anchored literal directory + simple extension `/services/api/*.rs`
+    if anchored && !dir_only && !direct_children_only {
+        let last_sl: u64 = rfind_byte(core, 0x2Fu8)
+        if last_sl != NO_INDEX && last_sl > 0u64 && last_sl + 3u64 < cn {
+            let dir_slice: [u8] = core[0u64..last_sl]
+            let file_part: [u8] = core[(last_sl + 1u64)..cn]
+            if file_part.len() >= 3u64
+                && file_part[0u64] == 0x2Au8
+                && file_part[1u64] == 0x2Eu8
+                && is_pure_literal_bytes(dir_slice, false)
+                && is_pure_literal_bytes(file_part[2u64..file_part.len()], false)
+            {
+                let ext_slice: [u8] = file_part[1u64..file_part.len()]
+                let ld: u64 = rfind_byte(ext_slice, 0x2Eu8)
+                meta.kind = .AnchoredDirExt
+                meta.lit_start = core_off.to_u32()
+                meta.lit_len = last_sl.to_u16()
+                meta.ext_start = (core_off + last_sl + 2u64).to_u32()
+                meta.ext_len = ext_slice.len().to_u16()
+                let fs: u64 = find_byte(dir_slice, 0x2Fu8)
+                let first_seg: [u8] = if fs != NO_INDEX { dir_slice[0u64..fs] } else { dir_slice }
+                meta.seg_hash = hash_ci_u32(first_seg)
+                meta.ext_hash = hash_ci_u32(ext_slice[ld..ext_slice.len()])
+                return meta
+            }
+        }
+    }
+
+    // 7. Unanchored directory patterns starting with `**/` or softprops unanchored `dir/*`, `dir/*.ext`, `dir/**`
+    let unanch_off: u64 = if starts_with_globstar_slash { 3u64 } else { 0u64 }
+    if !anchored && cn > unanch_off {
+        let rest: [u8] = core[unanch_off..cn]
+        let rest_off: u64 = core_off + unanch_off
+        let rn: u64 = rest.len()
+
+        // 7a. `**/dir/**` or `**/dir/`
+        if trailing_slash_globstar && rn > 3u64 {
+            let dir_slice: [u8] = rest[0u64..(rn - 3u64)]
+            if is_pure_literal_bytes(dir_slice, false) {
+                meta.kind = .AnyDirPrefix
+                meta.lit_start = rest_off.to_u32()
+                meta.lit_len = dir_slice.len().to_u16()
+                meta.bloom_mask = segments_bloom_mask(dir_slice)
+                return meta
+            }
+        } else if trailing_slash && rn > 1u64 {
+            let dir_slice: [u8] = rest[0u64..(rn - 1u64)]
+            if is_pure_literal_bytes(dir_slice, false) {
+                meta.kind = .AnyDirPrefix
+                meta.lit_start = rest_off.to_u32()
+                meta.lit_len = dir_slice.len().to_u16()
+                meta.bloom_mask = segments_bloom_mask(dir_slice)
+                return meta
+            }
+        }
+
+        // 7b. `**/dir/*` or softprops `docs/*`
+        if direct_children_only && rn > 2u64 {
+            let dir_slice: [u8] = rest[0u64..(rn - 2u64)]
+            if is_pure_literal_bytes(dir_slice, false) {
+                meta.kind = .AnyDirDirect
+                meta.lit_start = rest_off.to_u32()
+                meta.lit_len = dir_slice.len().to_u16()
+                meta.bloom_mask = segments_bloom_mask(dir_slice)
+                return meta
+            }
+        }
+
+        // 7c. `**/dir/*.ext`
+        if !dir_only && !direct_children_only {
+            let last_sl: u64 = rfind_byte(rest, 0x2Fu8)
+            if last_sl != NO_INDEX && last_sl > 0u64 && last_sl + 3u64 < rn {
+                let dir_slice: [u8] = rest[0u64..last_sl]
+                let file_part: [u8] = rest[(last_sl + 1u64)..rn]
+                if file_part.len() >= 3u64
+                    && file_part[0u64] == 0x2Au8
+                    && file_part[1u64] == 0x2Eu8
+                    && is_pure_literal_bytes(dir_slice, false)
+                    && is_pure_literal_bytes(file_part[2u64..file_part.len()], false)
+                {
+                    let ext_slice: [u8] = file_part[1u64..file_part.len()]
+                    let ld: u64 = rfind_byte(ext_slice, 0x2Eu8)
+                    meta.kind = .AnyDirExt
+                    meta.lit_start = rest_off.to_u32()
+                    meta.lit_len = last_sl.to_u16()
+                    meta.ext_start = (rest_off + last_sl + 2u64).to_u32()
+                    meta.ext_len = ext_slice.len().to_u16()
+                    meta.bloom_mask = segments_bloom_mask(dir_slice)
+                    meta.ext_hash = hash_ci_u32(ext_slice[ld..ext_slice.len()])
+                    return meta
+                }
+            }
+        }
+    }
+
+    // 8. General pattern: precompute optional O(1) first-segment or literal-segment Bloom filter!
+    if anchored {
+        let fs: u64 = find_byte(core, 0x2Fu8)
+        let first_seg: [u8] = if fs != NO_INDEX { core[0u64..fs] } else { core }
+        if first_seg.len() > 0u64 && is_pure_literal_bytes(first_seg, false) {
+            meta.lit_start = core_off.to_u32()
+            meta.lit_len = first_seg.len().to_u16()
+            meta.seg_hash = hash_ci_u32(first_seg)
+        }
+    } else if starts_with_globstar_slash && cn > 3u64 {
+        let after: [u8] = core[3u64..cn]
+        let fs: u64 = find_byte(after, 0x2Fu8)
+        let seg: [u8] = if fs != NO_INDEX { after[0u64..fs] } else { after }
+        if seg.len() > 0u64 && is_pure_literal_bytes(seg, false) {
+            meta.bloom_mask = bloom_bits(hash_ci_u32(seg))
+        }
+    }
+
+    meta
+}
+
+// ---------------------------------------------------------------------------
+// Anti-ReDoS Single-Segment & Multi-Segment Two-Pointer Matcher (0 heap allocs)
+// ---------------------------------------------------------------------------
+
+/// Match a single character class `[...]` starting at `pat[pi] == '['` against codepoint `cp`.
+///
+/// Returns `(matched, next_pi)` on a valid closed `[...]`, or `(false, NO_INDEX)` if unclosed
+/// (signaling the caller to treat `[` as a literal byte).
+priv fn match_char_class(
+    pat: [u8],
+    pi: u64,
+    cp: u32,
+    case_sensitive: bool,
+    allow_escapes: bool,
+) -> (bool, u64) {
+    let pn: u64 = pat.len()
+    let j: u64 = pi + 1u64
+    if j >= pn {
+        return (false, NO_INDEX)
+    }
+
+    let negated: bool = false
+    if pat[j] == 0x21u8 || pat[j] == 0x5Eu8 {
+        negated = true
+        j += 1u64
+    }
+    if j >= pn {
+        return (false, NO_INDEX)
+    }
+
+    let found: bool = false
+    let first_item: bool = true
+    let cp_lo: u32 = if !case_sensitive && cp >= 0x41u32 && cp <= 0x5Au32 {
+        cp + 32u32
+    } else {
+        cp
+    }
+
+    while j < pn {
+        if pat[j] == 0x5Du8 && !first_item {
+            let hit: bool = if negated { !found } else { found }
+            return (hit, j + 1u64)
+        }
+        first_item = false
+
+        // Decode start char (handling escape).
+        let (c1, next1): (u32, u64) = if allow_escapes && pat[j] == 0x5Cu8 && j + 1u64 < pn {
+            decode_utf8_at(pat, j + 1u64)
+        } else {
+            decode_utf8_at(pat, j)
+        }
+        j = next1
+
+        // Check for range `c1-c2` (when `-` is NOT immediately followed by closing `]`).
+        if j + 1u64 < pn && pat[j] == 0x2Du8 && pat[j + 1u64] != 0x5Du8 {
+            let (c2, next2): (u32, u64) = if allow_escapes && pat[j + 1u64] == 0x5Cu8 && j + 2u64 < pn {
+                decode_utf8_at(pat, j + 2u64)
+            } else {
+                decode_utf8_at(pat, j + 1u64)
+            }
+            j = next2
+            if cp >= c1 && cp <= c2 {
+                found = true
+            } else if !case_sensitive && cp < 0x80u32 && c1 < 0x80u32 && c2 < 0x80u32 {
+                let s_lo: u32 = if c1 >= 0x41u32 && c1 <= 0x5Au32 { c1 + 32u32 } else { c1 }
+                let e_lo: u32 = if c2 >= 0x41u32 && c2 <= 0x5Au32 { c2 + 32u32 } else { c2 }
+                let s_alpha: bool = s_lo >= 0x61u32 && s_lo <= 0x7Au32
+                let e_alpha: bool = e_lo >= 0x61u32 && e_lo <= 0x7Au32
+                if s_alpha && e_alpha && cp_lo >= s_lo && cp_lo <= e_lo {
+                    found = true
+                }
+            }
+        } else {
+            if cp == c1 {
+                found = true
+            } else if !case_sensitive && cp < 0x80u32 && c1 < 0x80u32 {
+                let c1_lo: u32 = if c1 >= 0x41u32 && c1 <= 0x5Au32 { c1 + 32u32 } else { c1 }
+                if cp_lo == c1_lo {
+                    found = true
+                }
+            }
+        }
+    }
+
+    (false, NO_INDEX)
+}
+
+/// Strictly linear-time O(|pat| + |text|) two-pointer glob matcher for a single segment
+/// (or full path when `forbid_slash == false` in `Softprops` mode). 0 heap allocations!
+priv fn match_wild_linear(
+    pat: [u8],
+    text: [u8],
+    case_sensitive: bool,
+    allow_escapes: bool,
+    forbid_slash: bool,
+) -> bool {
+    let pn: u64 = pat.len()
+    let sn: u64 = text.len()
+    let pi: u64 = 0u64
+    let si: u64 = 0u64
+    let star_pi: u64 = NO_INDEX
+    let star_si: u64 = 0u64
+
+    while si < sn {
+        if pi < pn && pat[pi] == 0x2Au8 {
+            // Collapse consecutive `*` in a single segment.
+            while pi < pn && pat[pi] == 0x2Au8 {
+                pi += 1u64
+            }
+            star_pi = pi
+            star_si = si
+            continue
+        }
+
+        if pi < pn {
+            let pb: u8 = pat[pi]
+            if allow_escapes && pb == 0x5Cu8 && pi + 1u64 < pn {
+                if byte_eq(pat[pi + 1u64], text[si], case_sensitive) {
+                    pi += 2u64
+                    si += 1u64
+                    continue
+                }
+            } else if pb == 0x3Fu8 {
+                if !forbid_slash || text[si] != 0x2Fu8 {
+                    let (_, next_si): (u32, u64) = decode_utf8_at(text, si)
+                    pi += 1u64
+                    si = next_si
+                    continue
+                }
+            } else if pb == 0x5Bu8 {
+                if !forbid_slash || text[si] != 0x2Fu8 {
+                    let (cp, next_si): (u32, u64) = decode_utf8_at(text, si)
+                    let (hit, next_pi): (bool, u64) = match_char_class(pat, pi, cp, case_sensitive, allow_escapes)
+                    if next_pi != NO_INDEX {
+                        if hit {
+                            pi = next_pi
+                            si = next_si
+                            continue
+                        }
+                    } else if text[si] == 0x5Bu8 {
+                        // Unclosed `[` falls back to literal `[`.
+                        pi += 1u64
+                        si += 1u64
+                        continue
+                    }
+                }
+            } else if byte_eq(pb, text[si], case_sensitive) {
+                pi += 1u64
+                si += 1u64
+                continue
+            }
+        }
+
+        if star_pi != NO_INDEX {
+            if forbid_slash && text[star_si] == 0x2Fu8 {
+                return false
+            }
+            star_si += 1u64
+            si = star_si
+            pi = star_pi
+            continue
+        }
+        return false
+    }
+
+    while pi < pn && pat[pi] == 0x2Au8 {
+        pi += 1u64
+    }
+    pi == pn
+}
+
+/// Extract next `/`-delimited segment from `buf` starting at `off`.
+/// Returns `(seg_start, seg_end, next_off)` where `next_off == buf.len()` at end.
+@inline(always)
+priv fn next_path_seg(buf: [u8], off: u64) -> (u64, u64, u64) {
+    let n: u64 = buf.len()
+    let i: u64 = off
+    while i < n && buf[i] != 0x2Fu8 {
+        i += 1u64
+    }
+    let next_off: u64 = if i < n { i + 1u64 } else { n }
+    (off, i, next_off)
+}
+
+/// Extract next `/`-delimited pattern segment from `pat` starting at `off`.
+@inline(always)
+priv fn next_pat_seg(pat: [u8], off: u64, allow_escapes: bool) -> (u64, u64, u64) {
+    let n: u64 = pat.len()
+    let i: u64 = off
+    while i < n {
+        if allow_escapes && pat[i] == 0x5Cu8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if pat[i] == 0x2Fu8 {
+            return (off, i, i + 1u64)
+        }
+        i += 1u64
+    }
+    (off, n, n)
+}
+
+/// Return `true` when pattern segment `seg` is exactly `**`.
+@inline(always)
+priv fn is_globstar_seg(seg: [u8]) -> bool {
+    seg.len() == 2u64 && seg[0u64] == 0x2Au8 && seg[1u64] == 0x2Au8
+}
+
+/// Two-pointer segment-level anti-ReDoS matcher (`O(m * k)` segment steps, 0 heap allocs).
+///
+/// `pat_core` has leading `/` stripped and trailing `/` stripped (represented by `dir_only`).
+/// When `anchored == false` and `pat_core` does not begin with `**/`, an implicit leading `**/`
+/// is activated via `star_p = 0, star_s = 0` with zero allocations.
+priv fn match_segments_exact(
+    pat_core: [u8],
+    path: [u8],
+    anchored: bool,
+    dir_only: bool,
+    case_sensitive: bool,
+    allow_escapes: bool,
+) -> bool {
+    let pn: u64 = pat_core.len()
+    let sn: u64 = path.len()
+    if pn == 0u64 || sn == 0u64 {
+        return false
+    }
+
+    // Strip any redundant trailing `/` or `/**` from `pat_core` into `p_end`;
+    // if `dir_only`, matching any non-empty suffix of segments after `p_end` succeeds.
+    let p_end: u64 = pn
+    if p_end > 0u64 && pat_core[p_end - 1u64] == 0x2Fu8 {
+        p_end -= 1u64
+    }
+    while p_end >= 3u64
+        && pat_core[p_end - 3u64] == 0x2Fu8
+        && pat_core[p_end - 2u64] == 0x2Au8
+        && pat_core[p_end - 1u64] == 0x2Au8
+    {
+        p_end -= 3u64
+    }
+    if p_end == 0u64 {
+        return sn > 0u64
+    }
+
+    let p_slice: [u8] = pat_core[0u64..p_end]
+    let p_off: u64 = 0u64
+    let s_off: u64 = 0u64
+    let star_p: u64 = NO_INDEX
+    let star_s: u64 = 0u64
+
+    // Implicit leading `**/` for unanchored patterns.
+    if !anchored {
+        star_p = 0u64
+        star_s = 0u64
+    }
+
+    let steps: u64 = 0u64
+    while s_off < sn {
+        steps += 1u64
+        if steps > DEFAULT_MAX_PATTERN_STEPS {
+            return false
+        }
+
+        // If `dir_only` and we matched all segments before trailing `/` / `/**`,
+        // `s_off < sn` proves there is at least one descendant segment -> MATCH!
+        if dir_only && p_off >= p_end {
+            return true
+        }
+
+        if p_off < p_end {
+            let (ps, pe, p_next): (u64, u64, u64) = next_pat_seg(p_slice, p_off, allow_escapes)
+            let pseg: [u8] = p_slice[ps..pe]
+            if is_globstar_seg(pseg) {
+                // Skip consecutive `**` segments.
+                let q: u64 = p_next
+                while q < p_end {
+                    let (qs, qe, q_next): (u64, u64, u64) = next_pat_seg(p_slice, q, allow_escapes)
+                    if is_globstar_seg(p_slice[qs..qe]) {
+                        q = q_next
+                    } else {
+                        break
+                    }
+                }
+                star_p = q
+                star_s = s_off
+                p_off = q
+                continue
+            }
+
+            let (ss, se, s_next): (u64, u64, u64) = next_path_seg(path, s_off)
+            if match_wild_linear(pseg, path[ss..se], case_sensitive, allow_escapes, true) {
+                p_off = p_next
+                s_off = s_next
+                continue
+            }
+        }
+
+        if star_p != NO_INDEX {
+            let (_, _, next_star_s): (u64, u64, u64) = next_path_seg(path, star_s)
+            star_s = next_star_s
+            s_off = star_s
+            p_off = star_p
+            continue
+        }
+        return false
+    }
+
+    if dir_only {
+        // Reached end of path without any descendant segment after the directory prefix.
+        return false
+    }
+
+    // Consume trailing `**` segments only when NOT `dir_only` (already stripped above).
+    while p_off < p_end {
+        let (ps, pe, p_next): (u64, u64, u64) = next_pat_seg(p_slice, p_off, allow_escapes)
+        if is_globstar_seg(p_slice[ps..pe]) {
+            p_off = p_next
+        } else {
+            break
+        }
+    }
+    p_off >= p_end
+}
+
+/// General pattern match including implied owned children (`foo/bar` owns `foo/bar/baz.rs`).
+priv fn match_general_with_parents(
+    source: [u8],
+    meta: CompiledPatternMeta,
+    path: [u8],
+    summary: PathSummary,
+    case_sensitive: bool,
+    allow_escapes: bool,
+) -> bool {
+    let raw: [u8] = meta.raw_slice(source)
+    let rn: u64 = raw.len()
+    if rn == 0u64 || path.len() == 0u64 {
+        return false
+    }
+
+    let is_anch: bool = meta.is_anchored()
+    let is_dir: bool = meta.is_dir_only()
+    let is_direct: bool = meta.is_direct_children_only()
+
+    // O(1) fast-reject prechecks on General patterns when precomputed during `analyze_pattern`:
+    if is_anch && meta.lit_len > 0u16 && summary.first_seg_hash != meta.seg_hash {
+        return false
+    }
+    if !is_anch && meta.bloom_mask != 0u64 && (summary.all_bloom & meta.bloom_mask) != meta.bloom_mask {
+        return false
+    }
+
+    // Strip leading `/`.
+    let lead: u64 = 0u64
+    while lead < rn && raw[lead] == 0x2Fu8 {
+        lead += 1u64
+    }
+    let core: [u8] = raw[lead..rn]
+    if core.len() == 0u64 {
+        return false
+    }
+
+    // Softprops no-slash wildcard mode (`*.js`, `/*.md` in softprops): `*` crosses `/`.
+    if !meta.has_slash() {
+        if match_wild_linear(core, path, case_sensitive, allow_escapes, false) {
+            return true
+        }
+        if !is_direct && !is_dir && summary.last_slash != NO_INDEX {
+            let cut: u64 = summary.last_slash
+            while cut > 0u64 {
+                if match_wild_linear(core, path[0u64..cut], case_sensitive, allow_escapes, false) {
+                    return true
+                }
+                cut = rfind_byte(path[0u64..cut], 0x2Fu8)
+                if cut == NO_INDEX {
+                    break
+                }
+            }
+        }
+        return false
+    }
+
+    if match_segments_exact(core, path, is_anch, is_dir, case_sensitive, allow_escapes) {
+        return true
+    }
+
+    // Implied owned children: if pattern does not end with `/*` or `/`, matching any ancestor
+    // directory prefix means this file inside that directory is owned too.
+    if !is_direct && !is_dir && summary.last_slash != NO_INDEX {
+        let cut: u64 = summary.last_slash
+        while cut > 0u64 {
+            if match_segments_exact(core, path[0u64..cut], is_anch, false, case_sensitive, allow_escapes) {
+                return true
+            }
+            cut = rfind_byte(path[0u64..cut], 0x2Fu8)
+            if cut == NO_INDEX {
+                break
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Fast-Path Helpers for Pre-Classified `PatternKind`s (0 heap allocs)
+// ---------------------------------------------------------------------------
+
+/// Return `true` when `dir` occurs as a complete `/`-bounded directory prefix inside `path`
+/// followed by `/` and at least one descendant byte (e.g. `apps/` in `foo/apps/bar.rs`).
+priv fn contains_dir_segment_prefix(path: [u8], dir: [u8], case_sensitive: bool) -> bool {
+    let pn: u64 = path.len()
+    let dn: u64 = dir.len()
+    if dn == 0u64 || pn <= dn + 1u64 {
+        return false
+    }
+    let pos: u64 = 0u64
+    let limit: u64 = pn - dn - 1u64
+    while pos <= limit {
+        if path[pos + dn] == 0x2Fu8 && bytes_eq_mode(path[pos..(pos + dn)], dir, case_sensitive) {
+            return true
+        }
+        // Advance directly to byte after next `/`.
+        let i: u64 = pos
+        while i < limit && path[i] != 0x2Fu8 {
+            i += 1u64
+        }
+        if i >= limit {
+            break
+        }
+        pos = i + 1u64
+    }
+    false
+}
+
+/// Return `true` when `path` has a direct parent directory path ending at `last_slash`
+/// whose trailing segment(s) match `dir` on a segment boundary (`**/dir/*`).
+@inline
+priv fn parent_ends_with_dir(path: [u8], last_slash: u64, dir: [u8], case_sensitive: bool) -> bool {
+    let dn: u64 = dir.len()
+    if last_slash < dn || dn == 0u64 {
+        return false
+    }
+    let start: u64 = last_slash - dn
+    if start > 0u64 && path[start - 1u64] != 0x2Fu8 {
+        return false
+    }
+    bytes_eq_mode(path[start..last_slash], dir, case_sensitive)
+}
+
+/// Return `true` if any `/`-delimited segment of `path` equals `lit` (handles exact basename
+/// AND implied children when a directory is named `lit`).
+priv fn any_segment_eq(path: [u8], lit: [u8], case_sensitive: bool) -> bool {
+    let pn: u64 = path.len()
+    let ln: u64 = lit.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= pn {
+        if i == pn || path[i] == 0x2Fu8 {
+            if i - start == ln && bytes_eq_mode(path[start..i], lit, case_sensitive) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Check if any directory segment in `path` before `last_slash` ends with `ext` (implied children
+/// for `*.ext` when a directory itself contains a `.` such as `foo.rs/bar.txt`).
+priv fn any_dir_ends_with(path: [u8], last_slash: u64, ext: [u8], case_sensitive: bool) -> bool {
+    let en: u64 = ext.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= last_slash {
+        if i == last_slash || path[i] == 0x2Fu8 {
+            if i - start >= en && bytes_eq_mode(path[(i - en)..i], ext, case_sensitive) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Public Matching Entry Points (0 heap allocs)
+// ---------------------------------------------------------------------------
+
+/// Match a pre-compiled [[CompiledPatternMeta]] against a normalized query `path` and its
+/// [[PathSummary]] under `opts` with **0 heap allocations**.
+pub fn pattern_matches_compiled(
+    source: [u8],
+    meta: CompiledPatternMeta,
+    path: [u8],
+    summary: PathSummary,
+    opts: ParseOptions,
+) -> bool {
+    let pn: u64 = summary.len
+    if pn == 0u64 {
+        return false
+    }
+    let case_sensitive: bool = opts.case_sensitive
+    let allow_escapes: bool = opts.allow_escapes
+
+    match meta.kind {
+        .CatchAll => true,
+
+        .ExtAny => {
+            // Fast 1-cycle check on the last-dot extension hash!
+            if summary.ext_hash == meta.ext_hash && summary.last_dot != NO_INDEX {
+                let ext: [u8] = meta.lit_slice(source)
+                if ends_with_bytes(path, ext, case_sensitive) {
+                    return true
+                }
+            }
+            // Rare fallback: only if a parent directory contains `.` (e.g. `foo.rs/bar.txt`).
+            if summary.has_dir_dot && summary.last_slash != NO_INDEX {
+                let ext: [u8] = meta.lit_slice(source)
+                return any_dir_ends_with(path, summary.last_slash, ext, case_sensitive)
+            }
+            false
+        },
+
+        .LiteralBasename => {
+            if summary.basename_hash == meta.seg_hash {
+                let lit: [u8] = meta.lit_slice(source)
+                let bstart: u64 = if summary.last_slash != NO_INDEX { summary.last_slash + 1u64 } else { 0u64 }
+                if bytes_eq_mode(path[bstart..pn], lit, case_sensitive) {
+                    return true
+                }
+            }
+            if summary.last_slash != NO_INDEX && (summary.dir_bloom & meta.bloom_mask) == meta.bloom_mask {
+                let lit: [u8] = meta.lit_slice(source)
+                return any_segment_eq(path[0u64..summary.last_slash], lit, case_sensitive)
+            }
+            false
+        },
+
+        .AnchoredExact => {
+            if summary.first_seg_hash != meta.seg_hash {
+                return false
+            }
+            let lit: [u8] = meta.lit_slice(source)
+            let ln: u64 = lit.len()
+            if pn == ln {
+                return bytes_eq_mode(path, lit, case_sensitive)
+            }
+            if pn > ln && path[ln] == 0x2Fu8 {
+                return bytes_eq_mode(path[0u64..ln], lit, case_sensitive)
+            }
+            false
+        },
+
+        .AnchoredDirPrefix => {
+            if summary.last_slash == NO_INDEX || summary.first_seg_hash != meta.seg_hash {
+                return false
+            }
+            let lit: [u8] = meta.lit_slice(source)
+            let ln: u64 = lit.len()
+            pn > ln + 1u64 && path[ln] == 0x2Fu8 && bytes_eq_mode(path[0u64..ln], lit, case_sensitive)
+        },
+
+        .AnchoredDirDirect => {
+            let ln: u64 = meta.lit_len.to_u64()
+            if summary.last_slash != ln || pn <= ln + 1u64 || summary.first_seg_hash != meta.seg_hash {
+                return false
+            }
+            let lit: [u8] = meta.lit_slice(source)
+            bytes_eq_mode(path[0u64..ln], lit, case_sensitive)
+        },
+
+        .AnchoredDirExt => {
+            if summary.first_seg_hash != meta.seg_hash {
+                return false
+            }
+            let ln: u64 = meta.lit_len.to_u64()
+            if summary.last_slash == ln && summary.ext_hash == meta.ext_hash && summary.last_dot != NO_INDEX {
+                let lit: [u8] = meta.lit_slice(source)
+                let ext: [u8] = meta.ext_slice(source)
+                if pn > ln + ext.len()
+                    && bytes_eq_mode(path[0u64..ln], lit, case_sensitive)
+                    && ends_with_bytes(path, ext, case_sensitive)
+                {
+                    return true
+                }
+            }
+            if summary.has_dir_dot && summary.last_slash > ln {
+                return match_general_with_parents(source, meta, path, summary, case_sensitive, allow_escapes)
+            }
+            false
+        },
+
+        .AnyDirPrefix => {
+            if summary.last_slash == NO_INDEX || (summary.dir_bloom & meta.bloom_mask) != meta.bloom_mask {
+                return false
+            }
+            let lit: [u8] = meta.lit_slice(source)
+            contains_dir_segment_prefix(path, lit, case_sensitive)
+        },
+
+        .AnyDirDirect => {
+            if summary.last_slash == NO_INDEX || (summary.dir_bloom & meta.bloom_mask) != meta.bloom_mask {
+                return false
+            }
+            let lit: [u8] = meta.lit_slice(source)
+            parent_ends_with_dir(path, summary.last_slash, lit, case_sensitive)
+        },
+
+        .AnyDirExt => {
+            if summary.last_slash == NO_INDEX || (summary.dir_bloom & meta.bloom_mask) != meta.bloom_mask {
+                return false
+            }
+            if summary.ext_hash == meta.ext_hash && summary.last_dot != NO_INDEX {
+                let lit: [u8] = meta.lit_slice(source)
+                let ext: [u8] = meta.ext_slice(source)
+                if pn > summary.last_slash + ext.len()
+                    && parent_ends_with_dir(path, summary.last_slash, lit, case_sensitive)
+                    && ends_with_bytes(path, ext, case_sensitive)
+                {
+                    return true
+                }
+            }
+            if summary.has_dir_dot {
+                return match_general_with_parents(source, meta, path, summary, case_sensitive, allow_escapes)
+            }
+            false
+        },
+
+        .General => match_general_with_parents(source, meta, path, summary, case_sensitive, allow_escapes),
+    }
+}
+
+/// Match a single CODEOWNERS pattern directly against `path` using default GitHub semantics
+/// with **0 heap allocations** (`@budget(max_heap_allocs: 0)`).
+pub fn pattern_matches(pat: [u8], path: [u8]) -> bool {
+    pattern_matches_with(pat, path, ParseOptions.github())
+}
+
+/// Match a single CODEOWNERS pattern directly against `path` under custom [[ParseOptions]]
+/// with **0 heap allocations**.
+pub fn pattern_matches_with(pat: [u8], path: [u8], opts: ParseOptions) -> bool {
+    let norm_path: [u8] = strip_leading_slashes(path)
+    if pat.len() == 0u64 || norm_path.len() == 0u64 {
+        return false
+    }
+    let meta: CompiledPatternMeta = analyze_pattern(pat, Range.new(0u64, pat.len()), opts.dialect, opts.allow_escapes)
+    let summary: PathSummary = summarize_path(norm_path)
+    pattern_matches_compiled(pat, meta, norm_path, summary, opts)
+}

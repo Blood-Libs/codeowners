@@ -1,0 +1,437 @@
+/// Core byte ranges, spans, error taxonomy (`CodeownersError`), dialect & parse options
+/// (`Dialect`, `ParseOptions`), and zero-allocation ASCII/UTF-8 byte helpers for `codeowners`.
+///
+/// All range, span, option, and error types are `@derive(Copy, Eq, Show)` so streaming iterators,
+/// anti-ReDoS pattern matching, and indexed resolution execute with 0 heap allocations
+/// (`@budget(max_heap_allocs: 0)`).
+namespace codeowners
+
+/// Default maximum step budget for anti-ReDoS pattern evaluation.
+pub const DEFAULT_MAX_PATTERN_STEPS: u64 = 65536u64
+
+/// Sentinel index indicating "none / not found" in zero-alloc stack structures.
+pub const NO_INDEX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Compact byte range `[start, end)` within a source buffer (16 bytes).
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a new [[Range]].
+@inline(always)
+pub fn Range.new(start: u64, end: u64) -> Range {
+    Range { start: start, end: end }
+}
+
+/// Construct an empty [[Range]] at `offset`.
+@inline(always)
+pub fn Range.empty(offset: u64) -> Range {
+    Range { start: offset, end: offset }
+}
+
+/// Byte length of the range.
+@inline(always)
+pub fn Range.len(r: Range) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Return `true` when the range is empty.
+@inline(always)
+pub fn Range.is_empty(r: Range) -> bool {
+    r.end <= r.start
+}
+
+/// Borrow the byte slice covered by `r` inside `data`.
+@inline(always)
+pub fn Range.slice(r: Range, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if r.start <= n { r.start } else { n }
+    let b: u64 = if r.end <= n { r.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// Byte span `[start, end)` with 1-based line number (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+}
+
+/// Construct a new [[Span]].
+@inline(always)
+pub fn Span.new(start: u64, end: u64, line: u64) -> Span {
+    Span { start: start, end: end, line: line }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end > s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Borrow the byte slice covered by `s` inside `data`.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] from { data } {
+    let n: u64 = data.len()
+    let a: u64 = if s.start <= n { s.start } else { n }
+    let b: u64 = if s.end <= n { s.end } else { n }
+    if b <= a { data[a..a] } else { data[a..b] }
+}
+
+/// CODEOWNERS matching dialect.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// Official GitHub CODEOWNERS specification: gitignore anchoring (a non-trailing `/`
+    /// anchors the pattern to repository root), case-sensitive matching, backslash escapes
+    /// (`\ `, `\#`), inline `#` comments, and last-match-wins ownership with unowned resets.
+    GitHub
+    /// Official GitLab CODEOWNERS specification: GitHub patterns plus `[SectionName][N]` and
+    /// `^[OptionalSection]` section headers, default section owners, and per-section
+    /// last-match-wins evaluation.
+    GitLab
+    /// Upstream `softprops/codeowners` (`0.1.3`) compatibility mode: case-insensitive ASCII
+    /// matching and `starts_with('*') || starts_with('/')` anchoring (`docs/*` floats as
+    /// `**/docs/*`).
+    Softprops
+}
+
+/// Recoverable errors produced by CODEOWNERS parsing, compilation, or zero-alloc indexing.
+@derive(Copy, Eq, Show)
+pub enum CodeownersError {
+    /// Input contained invalid UTF-8 at byte `offset`.
+    InvalidUtf8 { pub offset: u64 }
+    /// Pattern syntax is invalid (e.g. unclosed `[...`, `***`, or empty pattern).
+    InvalidPattern { pub line: u64, pub offset: u64 }
+    /// Owner token is neither `@username`, `@org/team`, nor `user@domain`.
+    InvalidOwner { pub line: u64, pub offset: u64 }
+    /// GitLab `[Section]` / `^[OptionalSection][N]` header is malformed.
+    InvalidSectionHeader { pub line: u64, pub offset: u64 }
+    /// Pattern begins with unsupported negation `!` in strict mode.
+    UnsupportedNegation { pub line: u64, pub offset: u64 }
+    /// Pattern matcher exceeded the anti-ReDoS step cap.
+    PatternComplexityLimit { pub max_steps: u64 }
+    /// Caller-supplied fixed buffer was too small for zero-allocation indexing.
+    BufferTooSmall { pub needed: u64, pub capacity: u64 }
+}
+
+/// Configuration knobs for CODEOWNERS parsing and resolution.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Anchoring and section semantics (`GitHub`, `GitLab`, or `Softprops`).
+    pub dialect: Dialect
+    /// Whether pattern matching is case-sensitive (GitHub/GitLab default: `true`; Softprops: `false`).
+    pub case_sensitive: bool
+    /// Strip unescaped inline `#` comments after rules/owners.
+    pub allow_inline_comments: bool
+    /// Interpret backslash escapes (`\ `, `\#`, `\\`, etc.) in patterns.
+    pub allow_escapes: bool
+    /// Parse GitLab `[Section][N]` and `^[OptionalSection]` section headers.
+    pub allow_gitlab_sections: bool
+    /// Fail with `CodeownersError.InvalidOwner` on invalid owner tokens (instead of skipping them).
+    pub strict_owners: bool
+    /// Fail with `CodeownersError.InvalidPattern` / `UnsupportedNegation` on malformed patterns.
+    pub strict_patterns: bool
+}
+
+/// Official GitHub CODEOWNERS defaults (lenient skipping of unknown owner tokens, case-sensitive).
+pub fn ParseOptions.github() -> ParseOptions {
+    ParseOptions {
+        dialect: .GitHub,
+        case_sensitive: true,
+        allow_inline_comments: true,
+        allow_escapes: true,
+        allow_gitlab_sections: false,
+        strict_owners: false,
+        strict_patterns: false,
+    }
+}
+
+/// Official GitLab CODEOWNERS defaults (enables `[Section][N]` / `^[Optional]` headers & defaults).
+pub fn ParseOptions.gitlab() -> ParseOptions {
+    ParseOptions {
+        dialect: .GitLab,
+        case_sensitive: true,
+        allow_inline_comments: true,
+        allow_escapes: true,
+        allow_gitlab_sections: true,
+        strict_owners: false,
+        strict_patterns: false,
+    }
+}
+
+/// Upstream `softprops/codeowners` (`0.1.3`) exact compatibility preset.
+pub fn ParseOptions.softprops() -> ParseOptions {
+    ParseOptions {
+        dialect: .Softprops,
+        case_sensitive: false,
+        allow_inline_comments: false,
+        allow_escapes: false,
+        allow_gitlab_sections: false,
+        strict_owners: false,
+        strict_patterns: false,
+    }
+}
+
+/// Strict GitHub CODEOWNERS preset rejecting invalid owners, malformed patterns, and `!` negation.
+pub fn ParseOptions.strict() -> ParseOptions {
+    ParseOptions {
+        dialect: .GitHub,
+        case_sensitive: true,
+        allow_inline_comments: true,
+        allow_escapes: true,
+        allow_gitlab_sections: false,
+        strict_owners: true,
+        strict_patterns: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation ASCII / UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` for ASCII horizontal whitespace (`' '` or `'\t'`).
+@inline(always)
+pub fn is_hws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+/// Return `true` for ASCII whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`, `'\x0B'`, `'\x0C'`).
+@inline(always)
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+/// Fold an ASCII uppercase byte `A`–`Z` to lowercase `a`–`z`.
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 32u8 } else { b }
+}
+
+/// Compare two bytes with optional ASCII case-insensitivity.
+@inline(always)
+pub fn byte_eq(a: u8, b: u8, case_sensitive: bool) -> bool {
+    if case_sensitive { a == b } else { ascii_lower(a) == ascii_lower(b) }
+}
+
+/// Exact byte-slice equality.
+@inline
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Byte-slice equality with optional ASCII case-insensitivity.
+@inline
+pub fn bytes_eq_mode(a: [u8], b: [u8], case_sensitive: bool) -> bool {
+    if case_sensitive {
+        return bytes_eq(a, b)
+    }
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return `true` when `haystack` starts with `prefix` under `case_sensitive`.
+@inline
+pub fn starts_with_bytes(haystack: [u8], prefix: [u8], case_sensitive: bool) -> bool {
+    let pn: u64 = prefix.len()
+    if haystack.len() < pn {
+        return false
+    }
+    if case_sensitive {
+        let i: u64 = 0u64
+        while i < pn {
+            if haystack[i] != prefix[i] {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if ascii_lower(haystack[i]) != ascii_lower(prefix[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return `true` when `haystack` ends with `suffix` under `case_sensitive`.
+@inline
+pub fn ends_with_bytes(haystack: [u8], suffix: [u8], case_sensitive: bool) -> bool {
+    let sn: u64 = suffix.len()
+    let hn: u64 = haystack.len()
+    if hn < sn {
+        return false
+    }
+    let off: u64 = hn - sn
+    if case_sensitive {
+        let i: u64 = 0u64
+        while i < sn {
+            if haystack[off + i] != suffix[i] {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let i: u64 = 0u64
+    while i < sn {
+        if ascii_lower(haystack[off + i]) != ascii_lower(suffix[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Return the index of the first occurrence of byte `needle` in `data`, or `NO_INDEX`.
+@inline
+pub fn find_byte(data: [u8], needle: u8) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        if data[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    NO_INDEX
+}
+
+/// Return the index of the last occurrence of byte `needle` in `data`, or `NO_INDEX`.
+@inline
+pub fn rfind_byte(data: [u8], needle: u8) -> u64 {
+    let i: u64 = data.len()
+    while i > 0u64 {
+        i -= 1u64
+        if data[i] == needle {
+            return i
+        }
+    }
+    NO_INDEX
+}
+
+/// Parse an unsigned ASCII decimal integer (`0..=u32.MAX`) without allocation.
+pub fn parse_ascii_u32(data: [u8]) -> Option<u32> {
+    let n: u64 = data.len()
+    if n == 0u64 || n > 10u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = data[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 0x30u8).to_u64()
+        if acc > 0xFFFF_FFFFu64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+/// Decode one UTF-8 scalar value starting at `data[pos]`, returning `(codepoint, next_pos)`.
+/// Invalid UTF-8 bytes fall back to advancing by 1 byte cleanly (zero traps).
+@inline
+pub fn decode_utf8_at(data: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = data.len()
+    if pos >= n {
+        return (0u32, pos)
+    }
+    let b0: u8 = data[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < n {
+        let b1: u8 = data[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x1Fu8).to_u32()) << 6u32) | ((b1 & 0x3Fu8).to_u32())
+            if cp >= 0x80u32 {
+                return (cp, pos + 2u64)
+            }
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < n {
+        let b1: u8 = data[pos + 1u64]
+        let b2: u8 = data[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x0Fu8).to_u32()) << 12u32)
+                | (((b1 & 0x3Fu8).to_u32()) << 6u32)
+                | ((b2 & 0x3Fu8).to_u32())
+            if cp >= 0x800u32 && !(cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+                return (cp, pos + 3u64)
+            }
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < n {
+        let b1: u8 = data[pos + 1u64]
+        let b2: u8 = data[pos + 2u64]
+        let b3: u8 = data[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = (((b0 & 0x07u8).to_u32()) << 18u32)
+                | (((b1 & 0x3Fu8).to_u32()) << 12u32)
+                | (((b2 & 0x3Fu8).to_u32()) << 6u32)
+                | ((b3 & 0x3Fu8).to_u32())
+            if cp >= 0x10000u32 && cp <= 0x10FFFFu32 {
+                return (cp, pos + 4u64)
+            }
+        }
+    }
+    (b0.to_u32(), pos + 1u64)
+}
+
+/// Fast 32-bit FNV-1a hash of a byte slice (lowercased ASCII for case-insensitive Bloom/tag filtering).
+@inline
+@overflow(wrap)
+pub fn hash_ci_u32(data: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5u32
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u32 = ascii_lower(data[i]).to_u32()
+        h = (h ^ b) * 0x0100_0193u32
+        i += 1u64
+    }
+    h
+}
+
+/// Compute a 2-bit 64-bit Bloom signature for a path segment hash.
+@inline(always)
+pub fn bloom_bits(h: u32) -> u64 {
+    let b1: u64 = (h & 63u32).to_u64()
+    let b2: u64 = ((h >> 6u32) & 63u32).to_u64()
+    (1u64 << b1) | (1u64 << b2)
+}
+
+/// Clone a byte slice into an owned `str` (used only in owned DOM/writer APIs).
+pub fn slice_to_owned_str(data: [u8]) -> str fails { CodeownersError } {
+    std.text.from_utf8_slice(data) catch {
+        std.Malformed => fail .InvalidUtf8 { offset: 0u64 },
+    }
+}

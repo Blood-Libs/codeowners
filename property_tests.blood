@@ -1,0 +1,361 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for streaming parsing, pattern matching,
+/// `owners_of_streaming`, `Owners.resolve`, and `index_codeowners_into` / `resolve_indexed`,
+/// plus `std.Tape` differential property tests and arbitrary-byte zero-trap fuzzing.
+namespace codeowners
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_line_and_owner_iter(cfg: [u8]) -> u64 {
+    let it: CodeownersLineIter = CodeownersLineIter.with_options(ParseOptions.gitlab())
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ev) = it.next(cfg) else { break }
+        match ev {
+            .Blank { line } => acc = (acc * 31u64) ^ line,
+            .Comment { line, text } => acc = (acc * 31u64) ^ line ^ text.len(),
+            .SectionHeader { line, name, min_approvals, defaults_start, defaults_end, .. } => {
+                acc = (acc * 131u64) ^ line ^ name.len() ^ min_approvals.to_u64()
+                let oit: OwnerTokenIter = OwnerTokenIter.new(defaults_start, defaults_end)
+                loop {
+                    let .Some(tok) = oit.next(cfg) else { break }
+                    match tok {
+                        .Valid { owner } => acc = (acc * 17u64) ^ owner.kind.code().to_u64() ^ owner.range.len(),
+                        .Invalid { range } => acc = acc ^ range.len(),
+                    }
+                }
+            },
+            .InvalidSection { line, raw } => acc = acc ^ line ^ raw.len(),
+            .RuleLine { line, pattern, owners_start, owners_end } => {
+                acc = (acc * 131u64) ^ line ^ pattern.len()
+                let oit: OwnerTokenIter = OwnerTokenIter.new(owners_start, owners_end)
+                loop {
+                    let .Some(tok) = oit.next(cfg) else { break }
+                    match tok {
+                        .Valid { owner } => acc = (acc * 17u64) ^ owner.kind.code().to_u64() ^ owner.range.len(),
+                        .Invalid { range } => acc = acc ^ range.len(),
+                    }
+                }
+            },
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_pattern_suite() -> u64 {
+    let hits: u64 = 0u64
+    if pattern_matches("*", "src/main.rs") { hits += 1u64 }
+    if pattern_matches("*.rs", "crates/core/src/lib.rs") { hits += 2u64 }
+    if pattern_matches("Makefile", "services/api/Makefile") { hits += 4u64 }
+    if pattern_matches("/services/api/main.rs", "services/api/main.rs") { hits += 8u64 }
+    if pattern_matches("/build/logs/", "build/logs/app/error.log") { hits += 16u64 }
+    if pattern_matches("/docs/*", "docs/guide.md") { hits += 32u64 }
+    if pattern_matches("/services/api/*.rs", "services/api/router.rs") { hits += 64u64 }
+    if pattern_matches("apps/", "packages/apps/mobile/App.tsx") { hits += 128u64 }
+    if pattern_matches("**/proto/*.proto", "services/auth/proto/token.proto") { hits += 256u64 }
+    if pattern_matches("/services/**/migrations/[0-9][0-9]_*.sql", "services/billing/migrations/07_ledger.sql") { hits += 512u64 }
+    if pattern_matches("docs/my\\ file.md", "docs/my file.md") { hits += 1024u64 }
+    if !pattern_matches("**/a/**/a/**/a/**/a/**/b", "a/a/a/a/a/a/a/a/a/a/a/a/a/a/c") { hits += 2048u64 }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_streaming_resolve(cfg: [u8], p1: [u8], p2: [u8], p3: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    if owners_of_streaming(cfg, p1) is .Some(m1) {
+        acc = (acc * 31u64) ^ m1.line ^ (m1.owners_end - m1.owners_start)
+    }
+    if owners_of_streaming(cfg, p2) is .Some(m2) {
+        acc = (acc * 31u64) ^ m2.line ^ (m2.owners_end - m2.owners_start)
+    }
+    if owners_of_streaming(cfg, p3) is .Some(m3) {
+        acc = (acc * 31u64) ^ m3.line ^ (m3.owners_end - m3.owners_start)
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_owners_resolve_batch(owners: Owners, p1: [u8], p2: [u8], p3: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    let ps: [u64; 3] = [0u64; 3]
+    let _ = ps
+    if owners.resolve(p1) is .Some(m) {
+        acc = (acc * 31u64) ^ m.line ^ m.owners_count.to_u64()
+        let i: u64 = 0u64
+        while i < m.owners_count.to_u64() {
+            if owners.match_owner_view(m, i) is .Some(ov) {
+                acc = (acc * 17u64) ^ ov.kind.code().to_u64() ^ owners.owner_bytes(ov).len()
+            }
+            i += 1u64
+        }
+    }
+    if owners.resolve(p2) is .Some(m) {
+        acc = (acc * 31u64) ^ m.line ^ m.owners_count.to_u64()
+    }
+    if owners.resolve(p3) is .Some(m) {
+        acc = (acc * 31u64) ^ m.line ^ m.owners_count.to_u64()
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_full_index_and_resolve(cfg: [u8], p1: [u8], p2: [u8]) -> u64 fails { CodeownersError } {
+    let rules_buf: [IndexedRule; 32] = [IndexedRule.empty(); 32]
+    let owners_buf: [OwnerView; 64] = [OwnerView.empty(); 64]
+    let opts: ParseOptions = ParseOptions.github()
+    let (rc, oc): (u64, u64) = index_codeowners_into(cfg, opts, mut rules_buf, mut owners_buf)?
+    let acc: u64 = (rc * 131u64) ^ oc
+    if resolve_indexed(cfg, rules_buf[0u64..rc], p1, opts) is .Some(m1) {
+        acc = (acc * 31u64) ^ m1.line ^ m1.owners_count.to_u64()
+        let i: u64 = 0u64
+        while i < m1.owners_count.to_u64() {
+            let ov: OwnerView = owners_buf[m1.owners_start.to_u64() + i]
+            acc = (acc * 17u64) ^ ov.kind.code().to_u64() ^ ov.bytes(cfg).len()
+            i += 1u64
+        }
+    }
+    if resolve_indexed(cfg, rules_buf[0u64..rc], p2, opts) is .Some(m2) {
+        acc = (acc * 31u64) ^ m2.line ^ m2.owners_count.to_u64()
+    }
+    acc
+}
+
+test "budget_zero_alloc_streaming_iterators" {
+    let cfg: str = "# comment\n* @acme/eng\n[DB][2] @acme/dba\n*.sql\n/services/api/** @alice api@example.org\n"
+    let score: u64 = zero_alloc_line_and_owner_iter(cfg)
+    assert score != 0u64
+}
+
+test "budget_zero_alloc_pattern_matcher_all_kinds" {
+    assert zero_alloc_pattern_suite() == 4095u64
+}
+
+test "budget_zero_alloc_owners_of_streaming" {
+    let cfg: str = "*.rs @alice\n/services/api/** @acme/api\napps/ @bob\n/vendor/\n"
+    let score: u64 = zero_alloc_streaming_resolve(cfg, "services/api/main.rs", "x/apps/a.ts", "vendor/a.rs")
+    assert score != 0u64
+}
+
+test "budget_zero_alloc_compiled_owners_resolve" {
+    let cfg: str = "*.rs @alice @acme/rust\n/services/api/** @acme/api api@example.org\napps/ @bob\n/docs/* docs@example.org\n/vendor/\n"
+    let owners: Owners = Owners.parse_str(cfg)?
+    let score: u64 = zero_alloc_owners_resolve_batch(
+        owners,
+        "services/api/src/router.rs",
+        "packages/apps/web/index.ts",
+        "vendor/gen.rs",
+    )
+    assert score != 0u64
+}
+
+test "budget_zero_alloc_index_into_and_resolve_indexed" {
+    let cfg: str = "*.rs @alice\n*.ts @bob\n/services/billing/** @acme/billing billing@example.org\n**/migrations/** @acme/dba\n/vendor/\n"
+    let score: u64 = zero_alloc_full_index_and_resolve(cfg, "services/billing/migrations/01.sql", "vendor/a.rs")?
+    assert score != 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests & Zero-Trap Fuzzing
+// ---------------------------------------------------------------------------
+
+priv fn pick_pattern(mut t: std.Tape) -> str {
+    let pats: [str; 14] = [
+        "*",
+        "*.rs",
+        "*.ts",
+        "*.sql",
+        "Makefile",
+        "/docs/*",
+        "/docs/",
+        "apps/",
+        "/services/api/**",
+        "/services/api/*.rs",
+        "**/proto/*.proto",
+        "/services/**/migrations/**",
+        "/db/[0-9][0-9]_*.sql",
+        "/vendor/",
+    ]
+    pats[t.pick(14u64)].clone()
+}
+
+priv fn pick_owner(mut t: std.Tape) -> Owner {
+    let idx: u64 = t.pick(6u64)
+    if idx == 0u64 { return Owner.Username { value: "@alice" } }
+    if idx == 1u64 { return Owner.Username { value: "@bob" } }
+    if idx == 2u64 { return Owner.Team { value: "@acme/platform" } }
+    if idx == 3u64 { return Owner.Team { value: "@acme/security" } }
+    if idx == 4u64 { return Owner.Email { value: "docs@example.org" } }
+    Owner.Email { value: "ops@example.org" }
+}
+
+priv fn pick_path(mut t: std.Tape) -> str {
+    let paths: [str; 14] = [
+        "README.md",
+        "src/main.rs",
+        "packages/web/App.ts",
+        "db/01_init.sql",
+        "crates/core/Makefile",
+        "docs/guide.md",
+        "docs/nested/guide.md",
+        "packages/apps/mobile/index.ts",
+        "services/api/handler.rs",
+        "services/api/sub/handler.rs",
+        "services/auth/proto/user.proto",
+        "services/billing/migrations/02_add.sql",
+        "vendor/third_party/lib.rs",
+        "unmatched/file.bin",
+    ]
+    paths[t.pick(14u64)].clone()
+}
+
+test "prop_compiled_streaming_and_indexed_equivalence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: CodeownersWriter = CodeownersWriter.new()
+    let n_rules: u64 = 1u64 + t.pick(10u64)
+    let r: u64 = 0u64
+    while r < n_rules {
+        let pat: str = pick_pattern(mut t)
+        let n_own: u64 = t.pick(3u64)
+        let olist: Vec<Owner> = Vec.new<Owner>()
+        let k: u64 = 0u64
+        while k < n_own {
+            olist.push(pick_owner(mut t))
+            k += 1u64
+        }
+        w.rule(pat, olist.view_of())
+        r += 1u64
+    }
+    let text: str = w.finish()?
+    let compiled: Owners = Owners.parse_str(text)?
+
+    let rbuf: [IndexedRule; 32] = [IndexedRule.empty(); 32]
+    let obuf: [OwnerView; 64] = [OwnerView.empty(); 64]
+    let opts: ParseOptions = ParseOptions.github()
+    let (rc, _): (u64, u64) = index_codeowners_into(text, opts, mut rbuf, mut obuf)?
+    assert rc == compiled.rule_count()
+
+    let q: u64 = 0u64
+    while q < 8u64 {
+        let path: str = pick_path(mut t)
+        let cm: Option<MatchView> = compiled.resolve(path)
+        let im: Option<MatchView> = resolve_indexed(text, rbuf[0u64..rc], path, opts)
+        let sm: Option<StreamingMatch> = owners_of_streaming(text, path)
+
+        assert cm == im
+        assert cm.is_some() == sm.is_some()
+        if cm is .Some(c) && sm is .Some(s) {
+            assert c.line == s.line
+            assert bytes_eq(compiled.match_pattern_bytes(c), s.pattern.slice(text))
+        }
+        q += 1u64
+    }
+}
+
+test "prop_writer_to_codeowners_round_trip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: CodeownersWriter = CodeownersWriter.new()
+    let n_rules: u64 = 1u64 + t.pick(8u64)
+    let r: u64 = 0u64
+    while r < n_rules {
+        let pat: str = pick_pattern(mut t)
+        let n_own: u64 = t.pick(3u64)
+        let olist: Vec<Owner> = Vec.new<Owner>()
+        let k: u64 = 0u64
+        while k < n_own {
+            olist.push(pick_owner(mut t))
+            k += 1u64
+        }
+        w.rule(pat, olist.view_of())
+        r += 1u64
+    }
+    let text1: str = w.finish()?
+    let o1: Owners = Owners.parse_str(text1)?
+    let text2: str = to_codeowners(o1)?
+    let o2: Owners = Owners.parse_str(text2)?
+
+    assert o1.rule_count() == o2.rule_count()
+    let q: u64 = 0u64
+    while q < 6u64 {
+        let p: str = pick_path(mut t)
+        assert o1.owners_of(p)? == o2.owners_of(p)?
+        q += 1u64
+    }
+}
+
+priv fn draw_fuzz_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let alphabet: [u8; 32] = [
+        0x5Bu8, 0x5Du8, 0x5Eu8, 0x40u8, 0x2Au8, 0x3Fu8, 0x2Fu8, 0x5Cu8,
+        0x23u8, 0x2Eu8, 0x2Du8, 0x21u8, 0x0Au8, 0x0Du8, 0x20u8, 0x09u8,
+        0x30u8, 0x31u8, 0x39u8, 0x61u8, 0x62u8, 0x72u8, 0x73u8, 0x74u8,
+        0x41u8, 0x5Au8, 0x5Fu8, 0xEFu8, 0xBBu8, 0xBFu8, 0xC3u8, 0xA9u8,
+    ]
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = if t.pick(8u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(32u64)]
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let runs: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let buf: Vec<u8> = draw_fuzz_bytes(mut t, 96u64)
+        let raw: [u8] = buf.view_of()
+
+        // 1. Streaming line iterator never traps.
+        let it: CodeownersLineIter = CodeownersLineIter.with_options(ParseOptions.gitlab())
+        let count: u64 = 0u64
+        loop {
+            let .Some(_) = it.next(raw) else { break }
+            count += 1u64
+            if count > 256u64 {
+                break
+            }
+        }
+
+        // 2. Streaming resolver never traps.
+        let _ = owners_of_streaming_with(raw, "services/api/main.rs", ParseOptions.gitlab())
+        let _ = owners_of_streaming_with(raw, "docs/guide.md", ParseOptions.softprops())
+
+        // 3. Compiled parser + resolver never traps.
+        let parsed_ok: bool = try {
+            let o: Owners = Owners.parse_with(raw, ParseOptions.gitlab())?
+            let _ = o.resolve("services/api/main.rs")
+            true
+        } catch {
+            CodeownersError.InvalidUtf8 { .. }
+            | CodeownersError.InvalidPattern { .. }
+            | CodeownersError.InvalidOwner { .. }
+            | CodeownersError.InvalidSectionHeader { .. }
+            | CodeownersError.UnsupportedNegation { .. }
+            | CodeownersError.PatternComplexityLimit { .. }
+            | CodeownersError.BufferTooSmall { .. } => false,
+        }
+        let _ = parsed_ok
+
+        // 4. Linter never traps.
+        let _ = validate_codeowners_with(raw, ParseOptions.gitlab())
+
+        // 5. Direct pattern matcher never traps.
+        let _ = pattern_matches(raw, "a/b/c.rs")
+
+        runs += 1u64
+    }
+    assert runs == 16u64
+}

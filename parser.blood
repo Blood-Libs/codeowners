@@ -1,0 +1,640 @@
+/// Compiled indexed CODEOWNERS resolver (`Owners`), GitLab multi-section resolver,
+/// and static linter (`validate_codeowners`, `validate_codeowners_with`).
+///
+/// `Owners.parse(bytes)` builds a flat, cache-friendly index of `@derive(Copy)` `IndexedRule`s
+/// and `OwnerView`s once; every subsequent `Owners.resolve(path)` runs with **0 heap allocations**
+/// (`@budget(max_heap_allocs: 0)` proven in the Blood BIR VM).
+namespace codeowners
+
+/// Compiled, flat-indexed CODEOWNERS document supporting zero-allocation resolution.
+pub struct Owners {
+    priv source: Vec<u8>
+    priv rules: Vec<IndexedRule>
+    priv owners: Vec<OwnerView>
+    priv sections: Vec<IndexedSectionMeta>
+    priv opts: ParseOptions
+}
+
+/// Parse a CODEOWNERS byte buffer under official GitHub defaults (`ParseOptions.github()`).
+pub fn Owners.parse(input: [u8]) -> Owners fails { CodeownersError } {
+    Owners.parse_with(input, ParseOptions.github())?
+}
+
+/// Parse a CODEOWNERS UTF-8 string under official GitHub defaults.
+pub fn Owners.parse_str(input: str) -> Owners fails { CodeownersError } {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    Owners.parse_with(bytes.view_of(), ParseOptions.github())?
+}
+
+/// Parse a CODEOWNERS byte buffer under custom [[ParseOptions]].
+pub fn Owners.parse_with(input: [u8], opts: ParseOptions) -> Owners fails { CodeownersError } {
+    // Copy source bytes once into contiguous owned storage.
+    let n: u64 = input.len()
+    let src: Vec<u8> = Vec.with_capacity<u8>(n)
+    let k: u64 = 0u64
+    while k < n {
+        src.push(input[k])
+        k += 1u64
+    }
+
+    let rules: Vec<IndexedRule> = Vec.with_capacity<IndexedRule>(32u64)
+    let owners_vec: Vec<OwnerView> = Vec.with_capacity<OwnerView>(64u64)
+    let sections: Vec<IndexedSectionMeta> = Vec.new<IndexedSectionMeta>()
+
+    let it: CodeownersLineIter = CodeownersLineIter.with_options(opts)
+    let cur_sec_id: u32 = 0u32
+    let cur_sec_def_start: u32 = 0u32
+    let cur_sec_def_count: u16 = 0u16
+
+    loop {
+        let .Some(ev) = it.next(src.view_of()) else { break }
+        match ev {
+            .Blank { .. } | .Comment { .. } => (),
+            .InvalidSection { line, raw } => {
+                if opts.strict_patterns {
+                    fail .InvalidSectionHeader { line: line, offset: raw.start }
+                }
+            },
+            .SectionHeader { line, name, optional, min_approvals, defaults_start, defaults_end } => {
+                let dstart: u32 = owners_vec.len().to_u32()
+                let dcnt: u64 = 0u64
+                let oit: OwnerTokenIter = OwnerTokenIter.new(defaults_start, defaults_end)
+                loop {
+                    let .Some(tok) = oit.next(src.view_of()) else { break }
+                    match tok {
+                        .Valid { owner } => {
+                            owners_vec.push(owner)
+                            dcnt += 1u64
+                        },
+                        .Invalid { range } => {
+                            if opts.strict_owners {
+                                fail .InvalidOwner { line: line, offset: range.start }
+                            }
+                        },
+                    }
+                }
+                // Check if a GitLab section with the same name (case-insensitive) already exists.
+                let found_sec: u32 = 0u32
+                let si: u64 = 0u64
+                let name_bytes: [u8] = name.slice(src.view_of())
+                while si < sections.len() {
+                    let existing: IndexedSectionMeta = sections[si]
+                    if bytes_eq_mode(existing.name.slice(src.view_of()), name_bytes, false) {
+                        found_sec = (si + 1u64).to_u32()
+                        // Update section defaults/header attributes to latest block's defaults.
+                        sections[si] = IndexedSectionMeta {
+                            name: existing.name,
+                            optional: optional,
+                            min_approvals: if min_approvals > 0u32 { min_approvals } else { existing.min_approvals },
+                            defaults_start: if dcnt > 0u64 { dstart } else { existing.defaults_start },
+                            defaults_count: if dcnt > 0u64 { dcnt.to_u16() } else { existing.defaults_count },
+                            line: existing.line,
+                        }
+                        break
+                    }
+                    si += 1u64
+                }
+                if found_sec == 0u32 {
+                    sections.push(IndexedSectionMeta {
+                        name: name,
+                        optional: optional,
+                        min_approvals: min_approvals,
+                        defaults_start: dstart,
+                        defaults_count: dcnt.to_u16(),
+                        line: line.to_u32(),
+                    })
+                    found_sec = sections.len().to_u32()
+                }
+                cur_sec_id = found_sec
+                cur_sec_def_start = dstart
+                cur_sec_def_count = dcnt.to_u16()
+            },
+            .RuleLine { line, pattern, owners_start, owners_end } => {
+                if opts.strict_patterns {
+                    validate_pattern_syntax(
+                        pattern.slice(src.view_of()),
+                        opts.allow_escapes,
+                        line,
+                        pattern.start,
+                    )?
+                }
+                let meta: CompiledPatternMeta = analyze_pattern(
+                    src.view_of(),
+                    pattern,
+                    opts.dialect,
+                    opts.allow_escapes,
+                )
+                let r_ostart: u32 = owners_vec.len().to_u32()
+                let r_ocnt: u64 = 0u64
+                let oit: OwnerTokenIter = OwnerTokenIter.new(owners_start, owners_end)
+                loop {
+                    let .Some(tok) = oit.next(src.view_of()) else { break }
+                    match tok {
+                        .Valid { owner } => {
+                            owners_vec.push(owner)
+                            r_ocnt += 1u64
+                        },
+                        .Invalid { range } => {
+                            if opts.strict_owners {
+                                fail .InvalidOwner { line: line, offset: range.start }
+                            }
+                        },
+                    }
+                }
+                let inherits: bool = opts.allow_gitlab_sections
+                    && r_ocnt == 0u64
+                    && cur_sec_id > 0u32
+                    && cur_sec_def_count > 0u16
+                let eff_start: u32 = if inherits { cur_sec_def_start } else { r_ostart }
+                let eff_count: u16 = if inherits { cur_sec_def_count } else { r_ocnt.to_u16() }
+
+                rules.push(IndexedRule {
+                    meta: meta,
+                    owners_start: eff_start,
+                    owners_count: eff_count,
+                    inherits_section_defaults: inherits,
+                    section_index: cur_sec_id,
+                    line: line.to_u32(),
+                })
+            },
+        }
+    }
+
+    Owners {
+        source: src,
+        rules: rules,
+        owners: owners_vec,
+        sections: sections,
+        opts: opts,
+    }
+}
+
+/// Number of compiled rules.
+@inline(always)
+pub fn Owners.rule_count(o: Owners) -> u64 {
+    o.rules.len()
+}
+
+/// Number of GitLab sections parsed.
+@inline(always)
+pub fn Owners.section_count(o: Owners) -> u64 {
+    o.sections.len()
+}
+
+/// Total number of stored owner views across all rules and section defaults.
+@inline(always)
+pub fn Owners.owner_entry_count(o: Owners) -> u64 {
+    o.owners.len()
+}
+
+/// Active [[ParseOptions]] used when compiling `o`.
+@inline(always)
+pub fn Owners.options(o: Owners) -> ParseOptions {
+    o.opts
+}
+
+/// Borrow the raw source bytes backing `o`.
+@inline(always)
+pub fn Owners.source_bytes(o: Owners) -> [u8] from { o } {
+    o.source.view_of()
+}
+
+/// Resolve last-match-wins ownership for `path` with **0 heap allocations**
+/// (`@budget(max_heap_allocs: 0)` proven!).
+pub fn Owners.resolve(o: Owners, path: [u8]) -> Option<MatchView> {
+    resolve_indexed(
+        o.source.view_of(),
+        o.rules.view_of(),
+        path,
+        o.opts,
+    )
+}
+
+/// Resolve last-match-wins ownership for a UTF-8 `str` path with **0 heap allocations**.
+pub fn Owners.resolve_str(o: Owners, path: str) -> Option<MatchView> {
+    o.resolve(path)
+}
+
+/// Borrow the `idx`-th [[OwnerView]] of a [[MatchView]] with **0 heap allocations**.
+@inline(always)
+pub fn Owners.match_owner_view(o: Owners, m: MatchView, idx: u64) -> Option<OwnerView> {
+    if idx >= m.owners_count.to_u64() {
+        return .None
+    }
+    let pos: u64 = m.owners_start.to_u64() + idx
+    if pos >= o.owners.len() {
+        return .None
+    }
+    .Some(o.owners[pos])
+}
+
+/// Borrow the raw bytes of an [[OwnerView]] inside `o` with **0 heap allocations**.
+@inline(always)
+pub fn Owners.owner_bytes(o: Owners, ov: OwnerView) -> [u8] from { o } {
+    ov.range.slice(o.source.view_of())
+}
+
+/// Borrow the pattern bytes of a [[MatchView]] inside `o` with **0 heap allocations**.
+@inline(always)
+pub fn Owners.match_pattern_bytes(o: Owners, m: MatchView) -> [u8] from { o } {
+    if m.rule_index >= o.rules.len() {
+        return o.source.view_of()[0u64..0u64]
+    }
+    o.rules[m.rule_index].meta.raw_slice(o.source.view_of())
+}
+
+/// Convenience owned query returning `Option<Vec<Owner>>` (matching `softprops/codeowners::Owners::of`).
+///
+/// - `.None`: no rule matched `path`.
+/// - `.Some([])`: a rule matched `path` with 0 owners (explicit unowned reset).
+/// - `.Some([..])`: the owners assigned by the last matching rule.
+pub fn Owners.owners_of(o: Owners, path: [u8]) -> Option<Vec<Owner>> fails { CodeownersError } {
+    let .Some(m) = o.resolve(path) else {
+        return .None
+    }
+    let cnt: u64 = m.owners_count.to_u64()
+    let out: Vec<Owner> = Vec.with_capacity<Owner>(cnt)
+    let i: u64 = 0u64
+    let base: u64 = m.owners_start.to_u64()
+    while i < cnt {
+        let ov: OwnerView = o.owners[base + i]
+        out.push(Owner.from_view(ov, o.source.view_of())?)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Resolve GitLab multi-section ownership for `path`.
+///
+/// Per GitLab CODEOWNERS semantics, each section (including the unsectioned top-level group `0`)
+/// is evaluated independently using last-match-wins; a matching rule inside a section with no
+/// explicit owners inherits that section's default owners.
+pub fn Owners.resolve_gitlab(o: Owners, path: [u8]) -> Vec<SectionMatch> fails { CodeownersError } {
+    let out: Vec<SectionMatch> = Vec.new<SectionMatch>()
+    let norm_path: [u8] = strip_leading_slashes(path)
+    if norm_path.len() == 0u64 || o.rules.len() == 0u64 {
+        return out
+    }
+    let summary: PathSummary = summarize_path(norm_path)
+    let src: [u8] = o.source.view_of()
+    let num_secs: u64 = o.sections.len() + 1u64
+
+    // Evaluate section 0 (unsectioned), then sections 1..=o.sections.len() in declaration order.
+    let sec_id: u64 = 0u64
+    while sec_id < num_secs {
+        let target: u32 = sec_id.to_u32()
+        let i: u64 = o.rules.len()
+        while i > 0u64 {
+            i -= 1u64
+            let r: IndexedRule = o.rules[i]
+            if r.section_index != target {
+                continue
+            }
+            if pattern_matches_compiled(src, r.meta, norm_path, summary, o.opts) {
+                let cnt: u64 = r.owners_count.to_u64()
+                let base: u64 = r.owners_start.to_u64()
+                let olist: Vec<Owner> = Vec.with_capacity<Owner>(cnt)
+                let oi: u64 = 0u64
+                while oi < cnt {
+                    olist.push(Owner.from_view(o.owners[base + oi], src)?)
+                    oi += 1u64
+                }
+                let pat_str: str = slice_to_owned_str(r.meta.raw_slice(src))?
+                if sec_id == 0u64 {
+                    out.push(SectionMatch {
+                        section_name: "",
+                        optional: false,
+                        min_approvals: 0u32,
+                        line: r.line.to_u64(),
+                        pattern: pat_str,
+                        owners: olist,
+                    })
+                } else {
+                    let sm: IndexedSectionMeta = o.sections[sec_id - 1u64]
+                    let sname: str = slice_to_owned_str(sm.name.slice(src))?
+                    out.push(SectionMatch {
+                        section_name: sname,
+                        optional: sm.optional,
+                        min_approvals: sm.min_approvals,
+                        line: r.line.to_u64(),
+                        pattern: pat_str,
+                        owners: olist,
+                    })
+                }
+                break
+            }
+        }
+        sec_id += 1u64
+    }
+    out
+}
+
+/// Materialize all parsed rules as owned [[Rule]] structs.
+pub fn Owners.rules(o: Owners) -> Vec<Rule> fails { CodeownersError } {
+    let src: [u8] = o.source.view_of()
+    let n: u64 = o.rules.len()
+    let out: Vec<Rule> = Vec.with_capacity<Rule>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let r: IndexedRule = o.rules[i]
+        let pat: str = slice_to_owned_str(r.meta.raw_slice(src))?
+        let olist: Vec<Owner> = Vec.new<Owner>()
+        if !r.inherits_section_defaults {
+            let cnt: u64 = r.owners_count.to_u64()
+            let base: u64 = r.owners_start.to_u64()
+            let j: u64 = 0u64
+            while j < cnt {
+                olist.push(Owner.from_view(o.owners[base + j], src)?)
+                j += 1u64
+            }
+        }
+        let sec_opt: Option<u32> = if r.section_index > 0u32 {
+            .Some(r.section_index - 1u32)
+        } else {
+            .None
+        }
+        out.push(Rule {
+            pattern: pat,
+            owners: olist,
+            section_index: sec_opt,
+            line: r.line.to_u64(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Materialize all parsed GitLab sections as owned [[Section]] structs.
+pub fn Owners.sections(o: Owners) -> Vec<Section> fails { CodeownersError } {
+    let src: [u8] = o.source.view_of()
+    let n: u64 = o.sections.len()
+    let out: Vec<Section> = Vec.with_capacity<Section>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let sm: IndexedSectionMeta = o.sections[i]
+        let sname: str = slice_to_owned_str(sm.name.slice(src))?
+        let dcnt: u64 = sm.defaults_count.to_u64()
+        let dbase: u64 = sm.defaults_start.to_u64()
+        let defs: Vec<Owner> = Vec.with_capacity<Owner>(dcnt)
+        let j: u64 = 0u64
+        while j < dcnt {
+            defs.push(Owner.from_view(o.owners[dbase + j], src)?)
+            j += 1u64
+        }
+        out.push(Section {
+            name: sname,
+            optional: sm.optional,
+            min_approvals: sm.min_approvals,
+            default_owners: defs,
+            line: sm.line.to_u64(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Static Validator & Shadowed/Unreachable Rule Linter (`validate_codeowners`)
+// ---------------------------------------------------------------------------
+
+/// Return `true` when rule `later` completely subsumes (shadows) every path matched by `earlier`.
+priv fn rule_shadows(source: [u8], earlier: CompiledPatternMeta, later: CompiledPatternMeta, case_sensitive: bool) -> bool {
+    // 1. Later CatchAll (`*` / `**` / `/**`) shadows every earlier rule in the same section!
+    if later.kind == .CatchAll {
+        return true
+    }
+
+    // 2. Identical raw pattern bytes shadow completely.
+    if bytes_eq_mode(earlier.raw_slice(source), later.raw_slice(source), case_sensitive) {
+        return true
+    }
+
+    // 3. AnchoredDirPrefix `/dir/` shadows any more specific anchored rule strictly under `/dir/`.
+    if later.kind == .AnchoredDirPrefix {
+        let ldir: [u8] = later.lit_slice(source)
+        let ldn: u64 = ldir.len()
+        match earlier.kind {
+            .AnchoredDirPrefix | .AnchoredDirDirect | .AnchoredDirExt | .AnchoredExact => {
+                let elit: [u8] = earlier.lit_slice(source)
+                let eln: u64 = elit.len()
+                if eln == ldn && earlier.kind != .AnchoredExact {
+                    return bytes_eq_mode(elit, ldir, case_sensitive)
+                }
+                if eln > ldn && elit[ldn] == 0x2Fu8 {
+                    return bytes_eq_mode(elit[0u64..ldn], ldir, case_sensitive)
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // 4. AnyDirPrefix `dir/` shadows AnchoredDirPrefix `/dir/`, AnyDirDirect `**/dir/*`, AnyDirExt `**/dir/*.ext`.
+    if later.kind == .AnyDirPrefix {
+        let ldir: [u8] = later.lit_slice(source)
+        match earlier.kind {
+            .AnchoredDirPrefix | .AnchoredDirDirect | .AnchoredDirExt | .AnyDirPrefix | .AnyDirDirect | .AnyDirExt => {
+                let elit: [u8] = earlier.lit_slice(source)
+                if bytes_eq_mode(elit, ldir, case_sensitive) {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+
+    false
+}
+
+/// Validate a CODEOWNERS file under default GitHub semantics and report all diagnostics:
+/// invalid pattern syntax, unsupported `!` negation, invalid owner tokens, duplicate owners,
+/// unowned resets, duplicate patterns, and shadowed/unreachable rules.
+pub fn validate_codeowners(input: [u8]) -> Vec<LintIssue> {
+    validate_codeowners_with(input, ParseOptions.github())
+}
+
+/// Validate a CODEOWNERS file under custom [[ParseOptions]].
+pub fn validate_codeowners_with(input: [u8], opts: ParseOptions) -> Vec<LintIssue> {
+    let issues: Vec<LintIssue> = Vec.new<LintIssue>()
+    let metas: Vec<CompiledPatternMeta> = Vec.new<CompiledPatternMeta>()
+    let lines: Vec<u64> = Vec.new<u64>()
+    let secs: Vec<u32> = Vec.new<u32>()
+    let sec_names: Vec<Range> = Vec.new<Range>()
+
+    let it: CodeownersLineIter = CodeownersLineIter.with_options(opts)
+    let cur_sec: u32 = 0u32
+    let cur_sec_has_defaults: bool = false
+
+    loop {
+        let .Some(ev) = it.next(input) else { break }
+        match ev {
+            .Blank { .. } | .Comment { .. } => (),
+            .InvalidSection { line, .. } => {
+                issues.push(LintIssue {
+                    severity: .Error,
+                    kind: .InvalidSectionHeader,
+                    line: line,
+                    shadowed_by_line: 0u64,
+                    detail: "malformed GitLab section header",
+                })
+            },
+            .SectionHeader { line, name, defaults_start, defaults_end, .. } => {
+                let found: u32 = 0u32
+                let si: u64 = 0u64
+                let nb: [u8] = name.slice(input)
+                while si < sec_names.len() {
+                    if bytes_eq_mode(sec_names[si].slice(input), nb, false) {
+                        found = (si + 1u64).to_u32()
+                        break
+                    }
+                    si += 1u64
+                }
+                if found == 0u32 {
+                    sec_names.push(name)
+                    found = sec_names.len().to_u32()
+                }
+                cur_sec = found
+
+                let valid_defs: u64 = 0u64
+                let oit: OwnerTokenIter = OwnerTokenIter.new(defaults_start, defaults_end)
+                loop {
+                    let .Some(tok) = oit.next(input) else { break }
+                    match tok {
+                        .Valid { .. } => valid_defs += 1u64,
+                        .Invalid { .. } => {
+                            issues.push(LintIssue {
+                                severity: .Error,
+                                kind: .InvalidOwnerToken,
+                                line: line,
+                                shadowed_by_line: 0u64,
+                                detail: "invalid default owner in section header",
+                            })
+                        },
+                    }
+                }
+                cur_sec_has_defaults = valid_defs > 0u64
+            },
+            .RuleLine { line, pattern, owners_start, owners_end } => {
+                let pat_bytes: [u8] = pattern.slice(input)
+                let syntax_ok: bool = true
+                validate_pattern_syntax(pat_bytes, opts.allow_escapes, line, pattern.start) catch {
+                    CodeownersError.UnsupportedNegation { .. } => {
+                        syntax_ok = false
+                        issues.push(LintIssue {
+                            severity: .Error,
+                            kind: .UnsupportedNegation,
+                            line: line,
+                            shadowed_by_line: 0u64,
+                            detail: "CODEOWNERS does not support '!' negation patterns",
+                        })
+                    },
+                    CodeownersError.InvalidPattern { .. }
+                    | CodeownersError.InvalidUtf8 { .. }
+                    | CodeownersError.InvalidOwner { .. }
+                    | CodeownersError.InvalidSectionHeader { .. }
+                    | CodeownersError.PatternComplexityLimit { .. }
+                    | CodeownersError.BufferTooSmall { .. } => {
+                        syntax_ok = false
+                        issues.push(LintIssue {
+                            severity: .Error,
+                            kind: .InvalidPatternSyntax,
+                            line: line,
+                            shadowed_by_line: 0u64,
+                            detail: "invalid CODEOWNERS pattern syntax",
+                        })
+                    },
+                }
+
+                let seen_owners: Vec<Range> = Vec.new<Range>()
+                let oit: OwnerTokenIter = OwnerTokenIter.new(owners_start, owners_end)
+                loop {
+                    let .Some(tok) = oit.next(input) else { break }
+                    match tok {
+                        .Valid { owner } => {
+                            let ob: [u8] = owner.range.slice(input)
+                            let dup: bool = false
+                            let j: u64 = 0u64
+                            while j < seen_owners.len() {
+                                if bytes_eq_mode(seen_owners[j].slice(input), ob, false) {
+                                    dup = true
+                                    break
+                                }
+                                j += 1u64
+                            }
+                            if dup {
+                                issues.push(LintIssue {
+                                    severity: .Warning,
+                                    kind: .DuplicateOwner,
+                                    line: line,
+                                    shadowed_by_line: 0u64,
+                                    detail: "duplicate owner on the same rule",
+                                })
+                            } else {
+                                seen_owners.push(owner.range)
+                            }
+                        },
+                        .Invalid { .. } => {
+                            issues.push(LintIssue {
+                                severity: .Error,
+                                kind: .InvalidOwnerToken,
+                                line: line,
+                                shadowed_by_line: 0u64,
+                                detail: "invalid owner token (expected @user, @org/team, or email@domain)",
+                            })
+                        },
+                    }
+                }
+
+                if seen_owners.len() == 0u64 && !(opts.allow_gitlab_sections && cur_sec > 0u32 && cur_sec_has_defaults) {
+                    issues.push(LintIssue {
+                        severity: .Info,
+                        kind: .UnownedReset,
+                        line: line,
+                        shadowed_by_line: 0u64,
+                        detail: "rule has no owners (resets ownership for matching paths)",
+                    })
+                }
+
+                if syntax_ok {
+                    let meta: CompiledPatternMeta = analyze_pattern(input, pattern, opts.dialect, opts.allow_escapes)
+                    metas.push(meta)
+                    lines.push(line)
+                    secs.push(cur_sec)
+                }
+            },
+        }
+    }
+
+    // Detect unreachable / shadowed rules (same section, later rule subsumes earlier rule).
+    let n: u64 = metas.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if secs[i] == secs[j] {
+                if bytes_eq_mode(metas[i].raw_slice(input), metas[j].raw_slice(input), opts.case_sensitive) {
+                    issues.push(LintIssue {
+                        severity: .Warning,
+                        kind: .DuplicatePattern,
+                        line: lines[i],
+                        shadowed_by_line: lines[j],
+                        detail: "rule is completely overridden by an identical later pattern",
+                    })
+                    break
+                } else if rule_shadows(input, metas[i], metas[j], opts.case_sensitive) {
+                    issues.push(LintIssue {
+                        severity: .Warning,
+                        kind: .ShadowedRule,
+                        line: lines[i],
+                        shadowed_by_line: lines[j],
+                        detail: "rule is completely shadowed by a broader later rule",
+                    })
+                    break
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    issues
+}

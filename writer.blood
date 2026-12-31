@@ -1,0 +1,236 @@
+/// Canonical GitHub & GitLab `CODEOWNERS` writer (`CodeownersWriter`, `to_codeowners`).
+///
+/// Emits clean, round-trip-faithful `CODEOWNERS` files:
+/// - Comments (`# ...`, safely splitting embedded newlines)
+/// - GitLab section headers (`[SectionName]`, `[SectionName][N]`, `^[OptionalSection][N]`, plus
+///   optional default section owners)
+/// - Rules with canonical whitespace/hash escaping (`\ `, `\#`) and owner lists
+/// - Optional column alignment (`rule_aligned`)
+/// - Full round-trip serialization of a parsed `Owners` via `to_codeowners(owners)`
+namespace codeowners
+
+/// Canonical `CODEOWNERS` text builder backed by `std.bytes.Bytes`.
+pub struct CodeownersWriter {
+    priv buf: std.bytes.Bytes
+}
+
+/// Construct a new empty [[CodeownersWriter]].
+pub fn CodeownersWriter.new() -> CodeownersWriter {
+    CodeownersWriter {
+        buf: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+/// Construct a new [[CodeownersWriter]] with preallocated byte capacity.
+pub fn CodeownersWriter.with_capacity(cap: u64) -> CodeownersWriter {
+    CodeownersWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+    }
+}
+
+/// Reset the internal buffer for reuse.
+pub fn CodeownersWriter.clear(mut w: CodeownersWriter) {
+    w.buf.clear()
+}
+
+/// Write a blank line.
+pub fn CodeownersWriter.blank_line(mut w: CodeownersWriter) {
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Write a `# ...` comment (splits multi-line text into multiple `# ` comment lines).
+pub fn CodeownersWriter.comment(mut w: CodeownersWriter, text: str) {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bytes[i] == 0x0Au8 {
+            let end: u64 = i
+            if end > start && bytes[end - 1u64] == 0x0Du8 {
+                end -= 1u64
+            }
+            w.buf.push_byte(0x23u8)
+            if end > start {
+                w.buf.push_byte(0x20u8)
+                w.buf.push_bytes(bytes[start..end])
+            }
+            w.buf.push_byte(0x0Au8)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Write a GitLab section header (`[Name]`, `[Name][N]`, `^[Name]`, `^[Name][N]`) with optional
+/// default section owners.
+pub fn CodeownersWriter.section(
+    mut w: CodeownersWriter,
+    name: str,
+    optional: bool,
+    min_approvals: u32,
+    defaults: [Owner],
+) {
+    if !w.buf.is_empty() {
+        w.buf.push_byte(0x0Au8)
+    }
+    if optional {
+        w.buf.push_byte(0x5Eu8)
+    }
+    w.buf.push_byte(0x5Bu8)
+    w.buf.push_str(name)
+    w.buf.push_byte(0x5Du8)
+    if min_approvals > 0u32 {
+        w.buf.push_byte(0x5Bu8)
+        w.buf.push_u64(min_approvals.to_u64())
+        w.buf.push_byte(0x5Du8)
+    }
+    let i: u64 = 0u64
+    while i < defaults.len() {
+        w.buf.push_byte(0x20u8)
+        w.buf.push_str(defaults[i].as_str())
+        i += 1u64
+    }
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Push a pattern escaping raw ASCII spaces and leading `#` unless already escaped.
+priv fn push_escaped_pattern(mut buf: std.bytes.Bytes, pat: [u8]) -> u64 {
+    let n: u64 = pat.len()
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = pat[i]
+        if b == 0x5Cu8 && i + 1u64 < n {
+            // Preserve existing escape pair verbatim.
+            buf.push_byte(b)
+            buf.push_byte(pat[i + 1u64])
+            written += 2u64
+            i += 2u64
+            continue
+        }
+        if b == 0x20u8 || b == 0x09u8 || (i == 0u64 && b == 0x23u8) {
+            buf.push_byte(0x5Cu8)
+            buf.push_byte(b)
+            written += 2u64
+            i += 1u64
+            continue
+        }
+        if b == 0x0Au8 || b == 0x0Du8 {
+            i += 1u64
+            continue
+        }
+        buf.push_byte(b)
+        written += 1u64
+        i += 1u64
+    }
+    written
+}
+
+/// Write a CODEOWNERS rule line `<pattern> <owner1> <owner2>...\n` (or `<pattern>\n` when unowned).
+pub fn CodeownersWriter.rule(mut w: CodeownersWriter, pattern: str, owners: [Owner]) {
+    let _ = push_escaped_pattern(mut w.buf, pattern)
+    let i: u64 = 0u64
+    while i < owners.len() {
+        w.buf.push_byte(0x20u8)
+        w.buf.push_str(owners[i].as_str())
+        i += 1u64
+    }
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Write a CODEOWNERS rule line with owners padded to start at column `pad_col`.
+pub fn CodeownersWriter.rule_aligned(mut w: CodeownersWriter, pattern: str, owners: [Owner], pad_col: u64) {
+    let plen: u64 = push_escaped_pattern(mut w.buf, pattern)
+    if owners.len() > 0u64 {
+        let spaces: u64 = if plen < pad_col { pad_col - plen } else { 1u64 }
+        let s: u64 = 0u64
+        while s < spaces {
+            w.buf.push_byte(0x20u8)
+            s += 1u64
+        }
+        let i: u64 = 0u64
+        while i < owners.len() {
+            if i > 0u64 {
+                w.buf.push_byte(0x20u8)
+            }
+            w.buf.push_str(owners[i].as_str())
+            i += 1u64
+        }
+    }
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Write a raw rule using pre-validated string owners.
+pub fn CodeownersWriter.rule_raw(mut w: CodeownersWriter, pattern: str, owners: [str]) {
+    let _ = push_escaped_pattern(mut w.buf, pattern)
+    let i: u64 = 0u64
+    while i < owners.len() {
+        w.buf.push_byte(0x20u8)
+        w.buf.push_str(owners[i])
+        i += 1u64
+    }
+    w.buf.push_byte(0x0Au8)
+}
+
+/// Consume the writer and return the canonical UTF-8 `CODEOWNERS` string.
+pub fn CodeownersWriter.finish(move w: CodeownersWriter) -> str fails { CodeownersError } {
+    w.buf.to_str() catch {
+        std.Malformed => fail .InvalidUtf8 { offset: 0u64 },
+    }
+}
+
+/// Consume the writer and return the raw bytes.
+pub fn CodeownersWriter.into_bytes(move w: CodeownersWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Serialize a compiled [[Owners]] document back to canonical `CODEOWNERS` text, preserving
+/// unsectioned rules, GitLab section headers (optionality, min approvals, default owners),
+/// and rule ordering (100% round-trip faithful).
+pub fn to_codeowners(owners: Owners) -> str fails { CodeownersError } {
+    let w: CodeownersWriter = CodeownersWriter.with_capacity(owners.source_bytes().len() + 64u64)
+    let rules: Vec<Rule> = owners.rules()?
+    let secs: Vec<Section> = owners.sections()?
+
+    let current_sec: Option<u32> = .None
+    let emitted_sec: Vec<bool> = Vec.filled<bool>(secs.len(), false)
+
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r_sec: Option<u32> = rules[i].section_index
+        if r_sec != current_sec {
+            if r_sec is .Some(sid) {
+                let sidx: u64 = sid.to_u64()
+                if sidx < secs.len() {
+                    w.section(
+                        secs[sidx].name.clone(),
+                        secs[sidx].optional,
+                        secs[sidx].min_approvals,
+                        secs[sidx].default_owners.view_of(),
+                    )
+                    emitted_sec[sidx] = true
+                }
+            }
+            current_sec = r_sec
+        }
+        w.rule(rules[i].pattern.clone(), rules[i].owners.view_of())
+        i += 1u64
+    }
+
+    // Emit any empty sections that had no rules.
+    let si: u64 = 0u64
+    while si < secs.len() {
+        if !emitted_sec[si] {
+            w.section(
+                secs[si].name.clone(),
+                secs[si].optional,
+                secs[si].min_approvals,
+                secs[si].default_owners.view_of(),
+            )
+        }
+        si += 1u64
+    }
+
+    w.finish()?
+}

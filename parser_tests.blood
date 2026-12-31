@@ -1,0 +1,501 @@
+/// Parser, resolver, upstream `softprops/codeowners` parity, GitHub & GitLab specs,
+/// static linter (`validate_codeowners`), and `CodeownersWriter` round-trip tests.
+namespace codeowners
+
+const SOFTPROPS_EXAMPLE: str = """
+# This is a comment.
+# Each line is a file pattern followed by one or more owners.
+
+# Default owners for everything in the repo.
+*       @global-owner1 @global-owner2
+
+# Order is important; the last matching pattern takes the most precedence.
+*.js    @js-owner
+
+# Email addresses are supported too.
+*.go docs@example.com
+
+# Files in /build/logs/ at root.
+/build/logs/ @doctocat
+
+# Direct children of docs/
+docs/*  docs@example.com
+
+# Any apps/ directory anywhere in the repo.
+apps/ @octocat
+
+# Files in /docs/ at root.
+/docs/ @doctocat
+"""
+
+test "owner_parse_and_display_upstream_parity" {
+    let u: Owner = Owner.parse("@user")?
+    assert u == Owner.Username { value: "@user" }
+    assert u.kind() == .Username
+    assert u.kind().code() == 1u8
+    assert u.to_canonical() == "@user"
+
+    let t: Owner = Owner.parse("@org/team")?
+    assert t == Owner.Team { value: "@org/team" }
+    assert t.kind() == .Team
+    assert t.kind().code() == 2u8
+    assert t.to_canonical() == "@org/team"
+
+    let e: Owner = Owner.parse("user@domain.com")?
+    assert e == Owner.Email { value: "user@domain.com" }
+    assert e.kind() == .Email
+    assert e.kind().code() == 3u8
+    assert e.to_canonical() == "user@domain.com"
+
+    let bad: bool = try {
+        let _ = Owner.parse("bogus")?
+        false
+    } catch {
+        CodeownersError.InvalidOwner { .. } => true,
+        CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidPattern { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert bad
+
+    let bad2: bool = try {
+        let _ = Owner.parse("@")?
+        false
+    } catch {
+        CodeownersError.InvalidOwner { .. } => true,
+        CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidPattern { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert bad2
+
+    let bad3: bool = try {
+        let _ = Owner.parse("@org/")?
+        false
+    } catch {
+        CodeownersError.InvalidOwner { .. } => true,
+        CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidPattern { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert bad3
+}
+
+test "upstream_softprops_wildcard_and_extensions" {
+    let owners: Owners = Owners.parse_with(SOFTPROPS_EXAMPLE, ParseOptions.softprops())?
+    assert owners.rule_count() == 7u64
+
+    assert owners.owners_of("foo.txt")? == .Some([
+        Owner.Username { value: "@global-owner1" },
+        Owner.Username { value: "@global-owner2" },
+    ])
+    assert owners.owners_of("foo/bar.txt")? == .Some([
+        Owner.Username { value: "@global-owner1" },
+        Owner.Username { value: "@global-owner2" },
+    ])
+
+    assert owners.owners_of("foo.js")? == .Some([Owner.Username { value: "@js-owner" }])
+    assert owners.owners_of("foo/bar.js")? == .Some([Owner.Username { value: "@js-owner" }])
+
+    assert owners.owners_of("foo.go")? == .Some([Owner.Email { value: "docs@example.com" }])
+    assert owners.owners_of("foo/bar.go")? == .Some([Owner.Email { value: "docs@example.com" }])
+}
+
+test "upstream_softprops_anchored_and_unanchored_rules" {
+    let owners: Owners = Owners.parse_with(SOFTPROPS_EXAMPLE, ParseOptions.softprops())?
+
+    // Anchored /build/logs/
+    assert owners.owners_of("build/logs/foo.go")? == .Some([Owner.Username { value: "@doctocat" }])
+    assert owners.owners_of("build/logs/foo/bar.go")? == .Some([Owner.Username { value: "@doctocat" }])
+    assert owners.owners_of("foo/build/logs/foo.go")? == .Some([Owner.Email { value: "docs@example.com" }])
+
+    // Unanchored docs/* in softprops mode
+    assert owners.owners_of("foo/docs/foo.js")? == .Some([Owner.Email { value: "docs@example.com" }])
+    assert owners.owners_of("foo/bar/docs/foo.js")? == .Some([Owner.Email { value: "docs@example.com" }])
+    // Nested inside docs/ does NOT match docs/* -> falls back to *.js
+    assert owners.owners_of("foo/bar/docs/foo/foo.js")? == .Some([Owner.Username { value: "@js-owner" }])
+
+    // Unanchored apps/
+    assert owners.owners_of("foo/apps/foo.js")? == .Some([Owner.Username { value: "@octocat" }])
+
+    // Anchored /docs/ overrides docs/* at root
+    assert owners.owners_of("docs/foo.js")? == .Some([Owner.Username { value: "@doctocat" }])
+}
+
+test "upstream_softprops_implied_children_owners" {
+    let owners: Owners = Owners.parse_with("foo/bar @doug\n", ParseOptions.softprops())?
+    assert owners.owners_of("foo/bar/baz.rs")? == .Some([Owner.Username { value: "@doug" }])
+    assert owners.owners_of("x/foo/bar/baz.rs")? == .Some([Owner.Username { value: "@doug" }])
+}
+
+test "github_spec_unowned_reset_inline_comments_and_escapes" {
+    let cfg: str = """
+# Global default
+* @acme/eng # everyone
+*.rs @alice @acme/rust # rust owners
+/docs/my\\ file.md @carol # escaped space
+\\#special.txt @dave
+/vendor/
+"""
+    let owners: Owners = Owners.parse_str(cfg)?
+    assert owners.rule_count() == 5u64
+
+    assert owners.owners_of("README.md")? == .Some([Owner.Team { value: "@acme/eng" }])
+    assert owners.owners_of("src/main.rs")? == .Some([
+        Owner.Username { value: "@alice" },
+        Owner.Team { value: "@acme/rust" },
+    ])
+    assert owners.owners_of("docs/my file.md")? == .Some([Owner.Username { value: "@carol" }])
+    assert owners.owners_of("#special.txt")? == .Some([Owner.Username { value: "@dave" }])
+    assert owners.owners_of("sub/#special.txt")? == .Some([Owner.Username { value: "@dave" }])
+
+    // Unowned reset `/vendor/` overrides `*.rs` and `*` with an empty owner list!
+    assert owners.owners_of("vendor/third_party/lib.rs")? == .Some([])
+    let .Some(m) = owners.resolve("vendor/third_party/lib.rs") else {
+        assert false
+        return
+    }
+    assert m.owners_count == 0u16
+    assert m.line == 6u64
+}
+
+test "github_no_match_returns_none" {
+    let cfg: str = "*.rs @alice\n/docs/ @bob\n"
+    let owners: Owners = Owners.parse_str(cfg)?
+    assert owners.resolve("README.md") == .None
+    assert owners.owners_of("README.md")? == .None
+    assert owners.owners_of("src/main.rs")? == .Some([Owner.Username { value: "@alice" }])
+}
+
+test "utf8_bom_and_crlf_handling" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // UTF-8 BOM
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str("# header\r\n*.rs\t@alice   @acme/core\r\n/docs/  docs@example.org\r\n")
+
+    let owners: Owners = Owners.parse(b.view_of())?
+    assert owners.rule_count() == 2u64
+    assert owners.owners_of("src/lib.rs")? == .Some([
+        Owner.Username { value: "@alice" },
+        Owner.Team { value: "@acme/core" },
+    ])
+    assert owners.owners_of("docs/index.md")? == .Some([Owner.Email { value: "docs@example.org" }])
+}
+
+test "strict_mode_rejects_invalid_owner_and_pattern" {
+    let bad_owner: bool = try {
+        let _ = Owners.parse_with("*.rs not-an-owner\n", ParseOptions.strict())?
+        false
+    } catch {
+        CodeownersError.InvalidOwner { line, .. } => line == 1u64,
+        CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidPattern { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert bad_owner
+
+    let bad_neg: bool = try {
+        let _ = Owners.parse_with("!*.rs @alice\n", ParseOptions.strict())?
+        false
+    } catch {
+        CodeownersError.UnsupportedNegation { line, .. } => line == 1u64,
+        CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidPattern { .. }
+        | CodeownersError.InvalidOwner { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert bad_neg
+
+    let bad_glob: bool = try {
+        let _ = Owners.parse_with("src/[unclosed @alice\n", ParseOptions.strict())?
+        false
+    } catch {
+        CodeownersError.InvalidPattern { line, .. } => line == 1u64,
+        CodeownersError.InvalidUtf8 { .. }
+        | CodeownersError.InvalidOwner { .. }
+        | CodeownersError.InvalidSectionHeader { .. }
+        | CodeownersError.UnsupportedNegation { .. }
+        | CodeownersError.PatternComplexityLimit { .. }
+        | CodeownersError.BufferTooSmall { .. } => false,
+    }
+    assert bad_glob
+}
+
+test "gitlab_sections_approvals_optional_and_default_owners" {
+    let cfg: str = """
+# Top-level unsectioned default
+* @acme/eng
+
+[Documentation] @acme/docs
+/docs/
+README.md @alice
+
+[Database][2] @acme/dba db@example.org
+*.sql
+/db/schema.sql @bob
+
+^[Optional QA][3] @acme/qa
+**/tests/**
+"""
+    let owners: Owners = Owners.parse_with(cfg, ParseOptions.gitlab())?
+    assert owners.section_count() == 3u64
+    assert owners.rule_count() == 6u64
+
+    let secs: Vec<Section> = owners.sections()?
+    assert secs[0u64].name == "Documentation"
+    assert !secs[0u64].optional
+    assert secs[0u64].min_approvals == 0u32
+    assert secs[0u64].default_owners == [Owner.Team { value: "@acme/docs" }]
+
+    assert secs[1u64].name == "Database"
+    assert !secs[1u64].optional
+    assert secs[1u64].min_approvals == 2u32
+    assert secs[1u64].default_owners == [
+        Owner.Team { value: "@acme/dba" },
+        Owner.Email { value: "db@example.org" },
+    ]
+
+    assert secs[2u64].name == "Optional QA"
+    assert secs[2u64].optional
+    assert secs[2u64].min_approvals == 3u32
+
+    // Rule `/docs/` omitted owners -> inherits `[Documentation]` default owner `@acme/docs`!
+    let m_docs: Vec<SectionMatch> = owners.resolve_gitlab("docs/guide.md")?
+    assert m_docs.len() == 2u64
+    assert m_docs[0u64].section_name == ""
+    assert m_docs[0u64].owners == [Owner.Team { value: "@acme/eng" }]
+    assert m_docs[1u64].section_name == "Documentation"
+    assert m_docs[1u64].owners == [Owner.Team { value: "@acme/docs" }]
+
+    // `db/schema.sql` matches unsectioned `*` AND `[Database]` rule `/db/schema.sql @bob` (overriding `*.sql`!).
+    let m_sql: Vec<SectionMatch> = owners.resolve_gitlab("db/schema.sql")?
+    assert m_sql.len() == 2u64
+    assert m_sql[1u64].section_name == "Database"
+    assert m_sql[1u64].min_approvals == 2u32
+    assert m_sql[1u64].owners == [Owner.Username { value: "@bob" }]
+
+    // `services/tests/mig.sql` matches unsectioned `*`, `[Database]` `*.sql` (default owners!), AND `^[Optional QA]`!
+    let m_multi: Vec<SectionMatch> = owners.resolve_gitlab("services/tests/mig.sql")?
+    assert m_multi.len() == 3u64
+    assert m_multi[0u64].section_name == ""
+    assert m_multi[1u64].section_name == "Database"
+    assert m_multi[1u64].owners == [
+        Owner.Team { value: "@acme/dba" },
+        Owner.Email { value: "db@example.org" },
+    ]
+    assert m_multi[2u64].section_name == "Optional QA"
+    assert m_multi[2u64].optional
+    assert m_multi[2u64].owners == [Owner.Team { value: "@acme/qa" }]
+}
+
+test "gitlab_case_insensitive_section_merge" {
+    let cfg: str = """
+[Backend] @acme/be
+*.rs
+
+[backend]
+/src/main.rs @alice
+"""
+    let owners: Owners = Owners.parse_with(cfg, ParseOptions.gitlab())?
+    assert owners.section_count() == 1u64
+    let res: Vec<SectionMatch> = owners.resolve_gitlab("src/main.rs")?
+    assert res.len() == 1u64
+    assert res[0u64].section_name == "Backend"
+    assert res[0u64].owners == [Owner.Username { value: "@alice" }]
+}
+
+test "lint_detects_shadowed_and_duplicate_rules" {
+    let cfg: str = """
+/services/api/main.rs @alice
+/services/ @acme/services
+*.rs @bob
+*.rs @carol
+* @acme/fallback
+"""
+    let issues: Vec<LintIssue> = validate_codeowners(cfg)
+    let has_shadow_dir: bool = false
+    let has_dup_rs: bool = false
+    let has_shadow_catchall: bool = false
+
+    let i: u64 = 0u64
+    while i < issues.len() {
+        let iss: LintIssue = issues[i]
+        if iss.kind == .ShadowedRule && iss.line == 1u64 && iss.shadowed_by_line == 2u64 {
+            has_shadow_dir = true
+        }
+        if iss.kind == .DuplicatePattern && iss.line == 3u64 && iss.shadowed_by_line == 4u64 {
+            has_dup_rs = true
+        }
+        if iss.kind == .ShadowedRule && iss.line == 4u64 && iss.shadowed_by_line == 5u64 {
+            has_shadow_catchall = true
+        }
+        i += 1u64
+    }
+    assert has_shadow_dir
+    assert has_dup_rs
+    assert has_shadow_catchall
+}
+
+test "lint_detects_invalid_tokens_syntax_duplicates_and_unowned" {
+    let cfg: str = """
+!ignored.txt @alice
+*.rs @alice @ALICE bad_token
+/vendor/
+src/[bad @bob
+"""
+    let issues: Vec<LintIssue> = validate_codeowners(cfg)
+    let found_neg: bool = false
+    let found_dup_owner: bool = false
+    let found_invalid_owner: bool = false
+    let found_unowned: bool = false
+    let found_bad_syntax: bool = false
+
+    let i: u64 = 0u64
+    while i < issues.len() {
+        match issues[i].kind {
+            .UnsupportedNegation => found_neg = true,
+            .DuplicateOwner => found_dup_owner = true,
+            .InvalidOwnerToken => found_invalid_owner = true,
+            .UnownedReset => found_unowned = true,
+            .InvalidPatternSyntax => found_bad_syntax = true,
+            _ => (),
+        }
+        i += 1u64
+    }
+    assert found_neg
+    assert found_dup_owner
+    assert found_invalid_owner
+    assert found_unowned
+    assert found_bad_syntax
+}
+
+test "lint_gitlab_same_pattern_in_different_sections_is_not_duplicate" {
+    let cfg: str = """
+[Security] @acme/sec
+*.rs
+
+[Performance] @acme/perf
+*.rs
+"""
+    let issues: Vec<LintIssue> = validate_codeowners_with(cfg, ParseOptions.gitlab())
+    assert issues.len() == 0u64
+}
+
+test "writer_canonical_formatting_and_round_trip_github" {
+    let w: CodeownersWriter = CodeownersWriter.new()
+    w.comment("Repository CODEOWNERS\nManaged canonically")
+    w.blank_line()
+    w.rule("*", [Owner.Team { value: "@acme/eng" }])
+    w.rule_aligned("*.rs", [Owner.Username { value: "@alice" }, Owner.Team { value: "@acme/rust" }], 24u64)
+    w.rule("docs/my file.md", [Owner.Email { value: "docs@example.org" }])
+    w.rule("#notes.txt", [Owner.Username { value: "@bob" }])
+    w.rule("/vendor/", [])
+
+    let out: str = w.finish()?
+    let parsed: Owners = Owners.parse_str(out)?
+    assert parsed.rule_count() == 5u64
+    assert parsed.owners_of("README.md")? == .Some([Owner.Team { value: "@acme/eng" }])
+    assert parsed.owners_of("src/lib.rs")? == .Some([
+        Owner.Username { value: "@alice" },
+        Owner.Team { value: "@acme/rust" },
+    ])
+    assert parsed.owners_of("docs/my file.md")? == .Some([Owner.Email { value: "docs@example.org" }])
+    assert parsed.owners_of("#notes.txt")? == .Some([Owner.Username { value: "@bob" }])
+    assert parsed.owners_of("vendor/a.rs")? == .Some([])
+
+    // Serialize back with `to_codeowners` and re-parse -> identical patterns, owners, and resolutions!
+    let canon: str = to_codeowners(parsed)?
+    let parsed2: Owners = Owners.parse_str(canon)?
+    let r1: Vec<Rule> = parsed.rules()?
+    let r2: Vec<Rule> = parsed2.rules()?
+    assert r1.len() == r2.len()
+    let ri: u64 = 0u64
+    while ri < r1.len() {
+        assert r1[ri].pattern == r2[ri].pattern
+        assert r1[ri].owners == r2[ri].owners
+        ri += 1u64
+    }
+    assert parsed2.owners_of("docs/my file.md")? == parsed.owners_of("docs/my file.md")?
+    assert parsed2.owners_of("#notes.txt")? == parsed.owners_of("#notes.txt")?
+    assert parsed2.owners_of("vendor/a.rs")? == parsed.owners_of("vendor/a.rs")?
+}
+
+test "writer_and_to_codeowners_round_trip_gitlab" {
+    let w: CodeownersWriter = CodeownersWriter.new()
+    w.rule("*", [Owner.Team { value: "@acme/eng" }])
+    w.section("Database", false, 2u32, [Owner.Team { value: "@acme/dba" }])
+    w.rule("*.sql", [])
+    w.rule("/db/schema.sql", [Owner.Username { value: "@bob" }])
+    w.section("QA", true, 1u32, [Owner.Team { value: "@acme/qa" }])
+    w.rule("**/tests/**", [])
+
+    let text: str = w.finish()?
+    let o1: Owners = Owners.parse_with(text, ParseOptions.gitlab())?
+    let text2: str = to_codeowners(o1)?
+    let o2: Owners = Owners.parse_with(text2, ParseOptions.gitlab())?
+
+    assert o1.sections()? == o2.sections()?
+    assert o1.rules()? == o2.rules()?
+    assert o1.resolve_gitlab("db/schema.sql")? == o2.resolve_gitlab("db/schema.sql")?
+    assert o1.resolve_gitlab("pkg/tests/a.sql")? == o2.resolve_gitlab("pkg/tests/a.sql")?
+}
+
+test "streaming_owners_of_matches_compiled_owners" {
+    let cfg: str = """
+* @acme/eng
+*.rs @alice
+/services/api/** @acme/api api@example.org
+/services/api/auth.rs @bob
+/vendor/
+"""
+    let compiled: Owners = Owners.parse_str(cfg)?
+    let paths: [str; 5] = [
+        "README.md",
+        "crates/core/lib.rs",
+        "services/api/handler.rs",
+        "services/api/auth.rs",
+        "vendor/foo.rs",
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let p: str = paths[i]
+        let cm: Option<MatchView> = compiled.resolve(p)
+        let sm: Option<StreamingMatch> = owners_of_streaming(cfg, p)
+        assert cm.is_some() == sm.is_some()
+        if cm is .Some(c) && sm is .Some(s) {
+            assert c.line == s.line
+            let oit: OwnerTokenIter = s.owners_iter()
+            let idx: u64 = 0u64
+            loop {
+                let .Some(tok) = oit.next(cfg) else { break }
+                if tok is .Valid { owner } {
+                    let .Some(cov) = compiled.match_owner_view(c, idx) else {
+                        assert false
+                        return
+                    }
+                    assert owner.kind == cov.kind
+                    assert bytes_eq(owner.bytes(cfg), compiled.owner_bytes(cov))
+                    idx += 1u64
+                }
+            }
+            assert idx == c.owners_count.to_u64()
+        }
+        i += 1u64
+    }
+}

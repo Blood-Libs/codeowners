@@ -1,0 +1,488 @@
+/// Owner types (`Owner`, `OwnerKind`, `OwnerView`), compiled pattern metadata (`PatternKind`,
+/// `CompiledPatternMeta`), GitLab sections (`Section`, `IndexedSectionMeta`), rule models
+/// (`Rule`, `IndexedRule`, `MatchView`, `SectionMatch`), and linter diagnostics (`LintIssue`).
+namespace codeowners
+
+// ---------------------------------------------------------------------------
+// Owners (`@username`, `@org/team`, `email@domain`)
+// ---------------------------------------------------------------------------
+
+/// Classification of a CODEOWNERS owner identifier.
+@derive(Copy, Eq, Show)
+pub enum OwnerKind {
+    /// `@username` (e.g. `@alice`)
+    Username
+    /// `@org/team` (e.g. `@acme/platform`)
+    Team
+    /// `user@domain` (e.g. `security@example.org`)
+    Email
+}
+
+/// Stable numeric discriminant for `OwnerKind` (`1` = Username, `2` = Team, `3` = Email).
+@inline(always)
+pub fn OwnerKind.code(k: OwnerKind) -> u8 {
+    match k {
+        .Username => 1u8,
+        .Team => 2u8,
+        .Email => 3u8,
+    }
+}
+
+/// Zero-allocation reference to an owner token inside the CODEOWNERS source buffer (24 bytes).
+@derive(Copy, Eq, Show)
+pub struct OwnerView {
+    pub kind: OwnerKind
+    pub range: Range
+}
+
+/// Construct an empty placeholder [[OwnerView]] (for stack arrays).
+@inline(always)
+pub fn OwnerView.empty() -> OwnerView {
+    OwnerView { kind: .Username, range: Range.empty(0u64) }
+}
+
+/// Borrow the raw bytes of this owner from `source`.
+@inline(always)
+pub fn OwnerView.bytes(v: OwnerView, source: [u8]) -> [u8] from { source } {
+    v.range.slice(source)
+}
+
+/// Classify a non-empty whitespace-free byte slice as an `OwnerKind` with 0 heap allocations.
+///
+/// Exact classification rules (aligned with GitHub/GitLab specs and `softprops/codeowners`):
+/// - `@org/team`: starts with `@`, contains `/` with >= 1 non-whitespace byte before `/`
+///   and >= 1 non-whitespace byte after `/`.
+/// - `@username`: starts with `@` followed by >= 1 non-whitespace byte (no `/`).
+/// - `user@domain`: contains `@` with >= 1 non-whitespace byte before `@` and >= 1
+///   non-whitespace byte after `@`.
+@inline
+pub fn classify_owner_bytes(tok: [u8]) -> Option<OwnerKind> {
+    let n: u64 = tok.len()
+    if n < 2u64 {
+        return .None
+    }
+    let first: u8 = tok[0u64]
+    if first == 0x40u8 {
+        // Starts with `@`: either `@org/team` (Team) or `@username` (Username).
+        let slash: u64 = NO_INDEX
+        let i: u64 = 1u64
+        while i < n {
+            let b: u8 = tok[i]
+            if is_ascii_ws(b) {
+                return .None
+            }
+            if b == 0x2Fu8 && slash == NO_INDEX {
+                slash = i
+            }
+            i += 1u64
+        }
+        if slash != NO_INDEX {
+            // Must have >= 1 char before `/` (after `@`) and >= 1 char after `/`.
+            if slash >= 2u64 && slash + 1u64 < n {
+                return .Some(.Team)
+            }
+            // `@/foo` or `@org/` -> still starts with `@` + non-ws; check `softprops` parity:
+            // `^@\S+/\S+` fails for `@/foo` and `@org/`, then `^@\S+` matches!
+            // Keep clean validation: reject bare `@/` or trailing `/`.
+            return .None
+        }
+        return .Some(.Username)
+    }
+
+    // Email form: `local@domain` (`^\S+@\S+` with non-empty local and domain).
+    let at_pos: u64 = NO_INDEX
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = tok[i]
+        if is_ascii_ws(b) {
+            return .None
+        }
+        if b == 0x40u8 && at_pos == NO_INDEX {
+            at_pos = i
+        }
+        i += 1u64
+    }
+    if at_pos != NO_INDEX && at_pos >= 1u64 && at_pos + 1u64 < n {
+        return .Some(.Email)
+    }
+    .None
+}
+
+/// Parse an [[OwnerView]] covering `source[range]` with 0 heap allocations.
+@inline
+pub fn parse_owner_view(source: [u8], range: Range) -> Option<OwnerView> {
+    let tok: [u8] = range.slice(source)
+    if classify_owner_bytes(tok) is .Some(kind) {
+        return .Some(OwnerView { kind: kind, range: range })
+    }
+    .None
+}
+
+/// Owned CODEOWNERS owner (`@username`, `@org/team`, or `email@domain`).
+@derive(Eq, Show)
+pub enum Owner {
+    /// `@username`
+    Username { pub value: str }
+    /// `@org/team`
+    Team { pub value: str }
+    /// `user@domain`
+    Email { pub value: str }
+}
+
+/// Parse an owned [[Owner]] from `s`.
+pub fn Owner.parse(s: str) -> Owner fails { CodeownersError } {
+    let bytes: [u8] = std.bytes.of_str(s)
+    let .Some(kind) = classify_owner_bytes(bytes) else {
+        fail .InvalidOwner { line: 0u64, offset: 0u64 }
+    }
+    match kind {
+        .Username => Owner.Username { value: s.clone() },
+        .Team => Owner.Team { value: s.clone() },
+        .Email => Owner.Email { value: s.clone() },
+    }
+}
+
+/// Convert an [[OwnerView]] into an owned [[Owner]].
+pub fn Owner.from_view(v: OwnerView, source: [u8]) -> Owner fails { CodeownersError } {
+    let text: str = slice_to_owned_str(v.range.slice(source))?
+    match v.kind {
+        .Username => Owner.Username { value: text },
+        .Team => Owner.Team { value: text },
+        .Email => Owner.Email { value: text },
+    }
+}
+
+/// Return the [[OwnerKind]] of an owned [[Owner]].
+@inline(always)
+pub fn Owner.kind(o: Owner) -> OwnerKind {
+    match o {
+        .Username { .. } => .Username,
+        .Team { .. } => .Team,
+        .Email { .. } => .Email,
+    }
+}
+
+/// Borrow the canonical string representation (`@user`, `@org/team`, or `email@domain`).
+@inline(always)
+pub fn Owner.as_str(o: Owner) -> view str from { o } {
+    match o {
+        .Username { value } => value[0u64..value.len()],
+        .Team { value } => value[0u64..value.len()],
+        .Email { value } => value[0u64..value.len()],
+    }
+}
+
+/// Clone the canonical string representation of an [[Owner]].
+pub fn Owner.to_canonical(o: Owner) -> str {
+    match o {
+        .Username { value } => value.clone(),
+        .Team { value } => value.clone(),
+        .Email { value } => value.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-classified pattern metadata (`PatternKind`, `CompiledPatternMeta`)
+// ---------------------------------------------------------------------------
+
+/// Fast-path classification of a CODEOWNERS pattern computed once during scan/compile.
+@derive(Copy, Eq, Show)
+pub enum PatternKind {
+    /// `*`, `**`, or `/**` — matches every non-empty path.
+    CatchAll
+    /// `*.ext` (unanchored literal extension suffix, e.g. `*.rs`, `*.ts`, `*.sql`, `*.proto`).
+    ExtAny
+    /// Literal basename with no `/` and no metacharacters (e.g. `Makefile`, `Dockerfile`, `Cargo.toml`).
+    LiteralBasename
+    /// Anchored literal path without trailing `/` or metacharacters (e.g. `/services/api/main.rs`).
+    /// Matches exact path or any descendant under `<path>/`.
+    AnchoredExact
+    /// Anchored literal directory subtree `/dir/` or `/dir/**` (e.g. `/services/`, `/build/logs/`).
+    AnchoredDirPrefix
+    /// Anchored literal directory direct children `/dir/*` (e.g. `/docs/*`).
+    AnchoredDirDirect
+    /// Anchored literal directory + simple extension `/dir/*.ext` (e.g. `/services/api/*.rs`).
+    AnchoredDirExt
+    /// Unanchored literal directory subtree `dir/` or `**/dir/**` (e.g. `apps/`, `**/migrations/**`).
+    AnyDirPrefix
+    /// Unanchored literal directory direct children `**/dir/*` (or softprops `docs/*`).
+    AnyDirDirect
+    /// Unanchored literal directory + simple extension `**/dir/*.ext` (e.g. `**/proto/*.proto`).
+    AnyDirExt
+    /// General CODEOWNERS pattern (`*`, `**`, `?`, `[abc]`, `[!a-z]`, escapes, `a/**/b`).
+    General
+}
+
+/// Bitflag constants for `CompiledPatternMeta.flags`.
+pub const PAT_FLAG_ANCHORED: u8 = 1u8
+pub const PAT_FLAG_DIR_ONLY: u8 = 2u8
+pub const PAT_FLAG_DIRECT_CHILDREN: u8 = 4u8
+pub const PAT_FLAG_HAS_SLASH: u8 = 8u8
+pub const PAT_FLAG_HAS_ESCAPES: u8 = 16u8
+pub const PAT_FLAG_HAS_DOUBLE_STAR: u8 = 32u8
+
+/// Compact pre-compiled descriptor of a single CODEOWNERS pattern (40 bytes, `@derive(Copy)`).
+///
+/// Stores byte offsets into the CODEOWNERS source buffer plus precomputed case-folded
+/// tags/Bloom masks so `Owners.resolve` rejects non-matching rules in ~1 CPU cycle with
+/// 0 false negatives and 0 heap allocations.
+@derive(Copy, Eq, Show)
+pub struct CompiledPatternMeta {
+    /// 64-bit Bloom bitmask of required directory segments (for `AnyDir*` / `LiteralBasename`).
+    pub bloom_mask: u64
+    /// Byte offset and length of the raw pattern token inside the CODEOWNERS source buffer.
+    pub raw_start: u32
+    pub raw_len: u32
+    /// Primary literal start offset inside `source` (e.g. `.rs`, `services/api`, `apps`, `Makefile`).
+    pub lit_start: u32
+    /// Secondary extension start offset inside `source` for `AnchoredDirExt` / `AnyDirExt`.
+    pub ext_start: u32
+    /// Case-folded FNV-1a u32 hash of the first segment (anchored) or literal basename.
+    pub seg_hash: u32
+    /// Case-folded FNV-1a u32 hash of the last-dot extension (for `*Ext*` kinds).
+    pub ext_hash: u32
+    /// Byte length of the primary literal slice.
+    pub lit_len: u16
+    /// Byte length of the secondary extension slice.
+    pub ext_len: u16
+    /// Pre-classified fast-path pattern kind.
+    pub kind: PatternKind
+    /// Packed `PAT_FLAG_*` bitfield.
+    pub flags: u8
+}
+
+/// Construct an empty placeholder [[CompiledPatternMeta]].
+pub fn CompiledPatternMeta.empty() -> CompiledPatternMeta {
+    CompiledPatternMeta {
+        bloom_mask: 0u64,
+        raw_start: 0u32,
+        raw_len: 0u32,
+        lit_start: 0u32,
+        ext_start: 0u32,
+        seg_hash: 0u32,
+        ext_hash: 0u32,
+        lit_len: 0u16,
+        ext_len: 0u16,
+        kind: .General,
+        flags: 0u8,
+    }
+}
+
+/// Return the raw pattern [[Range]] in `source`.
+@inline(always)
+pub fn CompiledPatternMeta.raw_range(m: CompiledPatternMeta) -> Range {
+    let s: u64 = m.raw_start.to_u64()
+    Range.new(s, s + m.raw_len.to_u64())
+}
+
+/// Return the raw pattern slice from `source`.
+@inline(always)
+pub fn CompiledPatternMeta.raw_slice(m: CompiledPatternMeta, source: [u8]) -> [u8] from { source } {
+    m.raw_range().slice(source)
+}
+
+/// Return the primary literal slice of `m` from `source`.
+@inline(always)
+pub fn CompiledPatternMeta.lit_slice(m: CompiledPatternMeta, source: [u8]) -> [u8] from { source } {
+    let a: u64 = m.lit_start.to_u64()
+    let b: u64 = a + m.lit_len.to_u64()
+    Range.new(a, b).slice(source)
+}
+
+/// Return the secondary extension slice of `m` from `source`.
+@inline(always)
+pub fn CompiledPatternMeta.ext_slice(m: CompiledPatternMeta, source: [u8]) -> [u8] from { source } {
+    let a: u64 = m.ext_start.to_u64()
+    let b: u64 = a + m.ext_len.to_u64()
+    Range.new(a, b).slice(source)
+}
+
+/// Whether this pattern is anchored to repository root.
+@inline(always)
+pub fn CompiledPatternMeta.is_anchored(m: CompiledPatternMeta) -> bool {
+    (m.flags & PAT_FLAG_ANCHORED) != 0u8
+}
+
+/// Whether this pattern matches only directory descendants (trailing `/` or `/**`).
+@inline(always)
+pub fn CompiledPatternMeta.is_dir_only(m: CompiledPatternMeta) -> bool {
+    (m.flags & PAT_FLAG_DIR_ONLY) != 0u8
+}
+
+/// Whether this pattern matches only direct children (trailing `/*`).
+@inline(always)
+pub fn CompiledPatternMeta.is_direct_children_only(m: CompiledPatternMeta) -> bool {
+    (m.flags & PAT_FLAG_DIRECT_CHILDREN) != 0u8
+}
+
+/// Whether normalized pattern requires literal `/` separator matching.
+@inline(always)
+pub fn CompiledPatternMeta.has_slash(m: CompiledPatternMeta) -> bool {
+    (m.flags & PAT_FLAG_HAS_SLASH) != 0u8
+}
+
+/// Whether pattern contains backslash escapes.
+@inline(always)
+pub fn CompiledPatternMeta.has_escapes(m: CompiledPatternMeta) -> bool {
+    (m.flags & PAT_FLAG_HAS_ESCAPES) != 0u8
+}
+
+/// Whether pattern contains `**` globstar segments.
+@inline(always)
+pub fn CompiledPatternMeta.has_double_star(m: CompiledPatternMeta) -> bool {
+    (m.flags & PAT_FLAG_HAS_DOUBLE_STAR) != 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Indexed & Owned Rules, GitLab Sections, Match Results, Linter Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Compact `@derive(Copy)` indexed rule stored in `Owners` and zero-alloc stack buffers.
+@derive(Copy, Eq, Show)
+pub struct IndexedRule {
+    pub meta: CompiledPatternMeta
+    /// Start index into the flat `owners` array.
+    pub owners_start: u32
+    /// Number of owners assigned to this rule (`0` = unowned reset or inherit section defaults).
+    pub owners_count: u16
+    /// `true` when rule explicitly listed 0 owners AND belongs to a GitLab section with default owners.
+    pub inherits_section_defaults: bool
+    /// Section index: `0` = unsectioned / default; `1..` = 1-based GitLab section index.
+    pub section_index: u32
+    /// 1-based source line number.
+    pub line: u32
+}
+
+/// Construct an empty placeholder [[IndexedRule]] for zero-alloc stack arrays.
+pub fn IndexedRule.empty() -> IndexedRule {
+    IndexedRule {
+        meta: CompiledPatternMeta.empty(),
+        owners_start: 0u32,
+        owners_count: 0u16,
+        inherits_section_defaults: false,
+        section_index: 0u32,
+        line: 0u32,
+    }
+}
+
+/// Zero-allocation metadata for a GitLab `[SectionName][N]` or `^[OptionalSection]` header.
+@derive(Copy, Eq, Show)
+pub struct IndexedSectionMeta {
+    /// Byte range of section name (inside `[...]`) in `source`.
+    pub name: Range
+    /// `true` for optional `^[Section]`, `false` for required `[Section]`.
+    pub optional: bool
+    /// Minimum required approvals `[N]` (`0` if omitted -> default 1 in GitLab).
+    pub min_approvals: u32
+    /// Start index of default section owners inside the flat `owners` array.
+    pub defaults_start: u32
+    /// Number of default section owners.
+    pub defaults_count: u16
+    /// 1-based source line number.
+    pub line: u32
+}
+
+/// Construct an empty placeholder [[IndexedSectionMeta]].
+pub fn IndexedSectionMeta.empty() -> IndexedSectionMeta {
+    IndexedSectionMeta {
+        name: Range.empty(0u64),
+        optional: false,
+        min_approvals: 0u32,
+        defaults_start: 0u32,
+        defaults_count: 0u16,
+        line: 0u32,
+    }
+}
+
+/// Zero-allocation match descriptor returned by `Owners.resolve` and `resolve_indexed`.
+@derive(Copy, Eq, Show)
+pub struct MatchView {
+    /// 0-based index into `rules` of the winning rule.
+    pub rule_index: u64
+    /// 1-based source line number of the winning rule.
+    pub line: u64
+    /// Start index into the flat `owners` array.
+    pub owners_start: u32
+    /// Number of effective owners (`0` means explicitly unowned reset).
+    pub owners_count: u16
+    /// GitLab section index (`0` = default/unsectioned, `1..` = 1-based section).
+    pub section_index: u32
+    /// `true` if effective owners came from the GitLab section's default owners.
+    pub from_section_defaults: bool
+}
+
+/// Owned GitLab section description.
+@derive(Eq, Show)
+pub struct Section {
+    pub name: str
+    pub optional: bool
+    pub min_approvals: u32
+    pub default_owners: Vec<Owner>
+    pub line: u64
+}
+
+/// Owned CODEOWNERS rule description.
+@derive(Eq, Show)
+pub struct Rule {
+    pub pattern: str
+    pub owners: Vec<Owner>
+    pub section_index: Option<u32>
+    pub line: u64
+}
+
+/// Owned per-section resolution result for GitLab multi-section CODEOWNERS files.
+@derive(Eq, Show)
+pub struct SectionMatch {
+    /// Section name (`""` for the unsectioned top-level rules).
+    pub section_name: str
+    /// `true` for optional `^[Section]`.
+    pub optional: bool
+    /// Minimum approvals specified via `[N]` (`0` when omitted).
+    pub min_approvals: u32
+    /// Winning 1-based line number within this section.
+    pub line: u64
+    /// Winning pattern string.
+    pub pattern: str
+    /// Effective owners for this section (either rule owners or inherited section defaults).
+    pub owners: Vec<Owner>
+}
+
+/// Severity of a diagnostic returned by `validate_codeowners`.
+@derive(Copy, Eq, Show)
+pub enum LintSeverity {
+    Error
+    Warning
+    Info
+}
+
+/// Specific category of a CODEOWNERS lint finding.
+@derive(Copy, Eq, Show)
+pub enum LintKind {
+    /// Earlier rule is completely shadowed by a later broader rule (e.g. `*` or enclosing `/dir/`).
+    ShadowedRule
+    /// Identical effective pattern appears multiple times in the same section.
+    DuplicatePattern
+    /// Rule specifies no owners (explicit unowned reset in GitHub, or inherits defaults in GitLab).
+    UnownedReset
+    /// Token in the owners list is not a valid `@username`, `@org/team`, or `email@domain`.
+    InvalidOwnerToken
+    /// Pattern contains malformed syntax (e.g. unclosed `[...`, `***`, trailing escape `\`).
+    InvalidPatternSyntax
+    /// Pattern starts with `!` negation, which GitHub CODEOWNERS does not support.
+    UnsupportedNegation
+    /// Same owner identifier appears more than once on the same rule line.
+    DuplicateOwner
+    /// Malformed GitLab `[Section]` / `^[Section][N]` header.
+    InvalidSectionHeader
+}
+
+/// Diagnostic finding emitted by `validate_codeowners`.
+@derive(Eq, Show)
+pub struct LintIssue {
+    pub severity: LintSeverity
+    pub kind: LintKind
+    pub line: u64
+    /// 1-based line of the later rule that shadows or duplicates this line (`0` if N/A).
+    pub shadowed_by_line: u64
+    pub detail: str
+}
