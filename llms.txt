@@ -25,3 +25,6 @@
 - `stream.blood` (565 LOC, 4 pub fn, 5 pub types)
 - `types.blood` (488 LOC, 2 pub fn, 20 pub types)
 - `writer.blood` (236 LOC, 1 pub fn, 1 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
