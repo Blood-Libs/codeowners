@@ -1,0 +1,27 @@
+# codeowners (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc GitHub & GitLab CODEOWNERS codec: 11 fast-path anti-ReDoS matcher + 64-bit segment Bloom filter, GitLab sections, 8-rule linter & CodeownersWriter
+
+- Version: v0.1.0
+- Package name: codeowners
+- Install: `blood pkg add github:Blood-Libs/codeowners@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/codeowners
+- Docs: https://blood-libs.github.io/codeowners/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.499 ms vs Rust 10.41 ms (20.86x Rust/Blood)
+- WASM32: Blood 0.559 ms vs Rust 16.09 ms
+- Native ELF: Blood 171.6 KiB vs Rust 1037.9 KiB (-83%)
+- Peak RSS: Blood 1832 KiB vs Rust 3320 KiB (-45%)
+
+## Modules (6 source files, 4773 LOC, 31 pub fn)
+- `error.blood` (437 LOC, 15 pub fn, 7 pub types)
+- `parser.blood` (640 LOC, 2 pub fn, 1 pub types)
+- `pattern.blood` (1263 LOC, 7 pub fn, 1 pub types)
+- `stream.blood` (565 LOC, 4 pub fn, 5 pub types)
+- `types.blood` (488 LOC, 2 pub fn, 20 pub types)
+- `writer.blood` (236 LOC, 1 pub fn, 1 pub types)
